@@ -56,6 +56,7 @@ local function run()
 	local enabled = false
 	local paused = false
 	local skill = 0.6
+	local aimPrecision = 1
 	local statusLabel
 	local hookedMeta, originalUpdate, wrappedUpdate
 	local practiceMeta, originalPracticeStep, wrappedPracticeStep
@@ -84,6 +85,7 @@ local function run()
 		local state = botStates[session]
 		if not state then
 			state = botModule.new(player.UserId + (session.own or 0), skill)
+			state.aimError = 285 * (1 - aimPrecision)
 			botStates[session] = state
 		end
 		return state
@@ -92,6 +94,7 @@ local function run()
 		local state = practiceBots[world]
 		if not state then
 			state = botModule.new(player.UserId + 1, skill)
+			state.aimError = 285 * (1 - aimPrecision)
 			practiceBots[world] = state
 		end
 		return state
@@ -319,13 +322,23 @@ local function run()
 	})
 	BotTab:CreateSlider({
 		Name = "Bot skill",
-		Info = "The game's bot skill setting. Changes take effect on the next decision.",
+		Info = "Controls the game's decision timing and other bot behaviors.",
 		Range = {10, 100},
 		Increment = 5,
 		Suffix = "%",
 		CurrentValue = 60,
 		Flag = "TurboSoccer_Skill",
 		Callback = function(value) skill = math.clamp((tonumber(value) or 60) / 100, 0.1, 1); resetBot() end
+	})
+	BotTab:CreateSlider({
+		Name = "Target precision",
+		Info = "100% removes the bot's random aim offset. Car physics and decisions can still miss.",
+		Range = {0, 100},
+		Increment = 5,
+		Suffix = "%",
+		CurrentValue = 100,
+		Flag = "TurboSoccer_TargetPrecision",
+		Callback = function(value) aimPrecision = math.clamp((tonumber(value) or 100) / 100, 0, 1); resetBot() end
 	})
 	statusLabel = BotTab:CreateLabel("Waiting for a live match")
 	BotTab:CreateButton({Name = "Check match now", Callback = findSession})
