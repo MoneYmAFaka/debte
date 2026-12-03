@@ -55,8 +55,8 @@ local function run()
 	local alive = true
 	local enabled = false
 	local paused = false
-	local skill = 0.6
-	local aimPrecision = 1
+	local difficulty = "Pro"
+	local difficulties = {Standard = 0.6, Competitive = 0.85, Pro = 1}
 	local statusLabel
 	local hookedMeta, originalUpdate, wrappedUpdate
 	local practiceMeta, originalPracticeStep, wrappedPracticeStep
@@ -67,7 +67,6 @@ local function run()
 	local botStates = setmetatable({}, {__mode = "k"})
 	local practiceBots = setmetatable({}, {__mode = "k"})
 	local practiceViews = setmetatable({}, {__mode = "k"})
-	local idleSince = setmetatable({}, {__mode = "k"})
 	local lastError = 0
 	local lastTelemetry = 0
 	local lastStatus = ""
@@ -79,13 +78,16 @@ local function run()
 	local function resetBot()
 		botStates = setmetatable({}, {__mode = "k"})
 		practiceBots = setmetatable({}, {__mode = "k"})
-		idleSince = setmetatable({}, {__mode = "k"})
+	end
+	local function newBot(seed)
+		local state = botModule.new(seed, difficulties[difficulty])
+		if difficulty == "Pro" then state.aimError = 0 end
+		return state
 	end
 	local function getBot(session)
 		local state = botStates[session]
 		if not state then
-			state = botModule.new(player.UserId + (session.own or 0), skill)
-			state.aimError = 285 * (1 - aimPrecision)
+			state = newBot(player.UserId + (session.own or 0))
 			botStates[session] = state
 		end
 		return state
@@ -93,8 +95,7 @@ local function run()
 	local function getPracticeBot(world)
 		local state = practiceBots[world]
 		if not state then
-			state = botModule.new(player.UserId + 1, skill)
-			state.aimError = 285 * (1 - aimPrecision)
+			state = newBot(player.UserId + 1)
 			practiceBots[world] = state
 		end
 		return state
@@ -105,41 +106,10 @@ local function run()
 		local phase = session.match.phase
 		return phase == "play" or phase == "countdown"
 	end
-	local function chaseBall(match, own, controls)
-		local slot = match.cars and match.cars[own]
-		local car = slot and slot.car
-		local body = car and car.body
-		local ball = match.ball and match.ball.body
-		if not body or not ball or typeof(body.pos) ~= "Vector3" or typeof(ball.pos) ~= "Vector3" then return false end
-		local towardGoal = slot.team == 0 and 1 or -1
-		local ballDistance = (ball.pos - body.pos).Magnitude
-		local target = ballDistance < 320 and ball.pos or ball.pos - Vector3.new(0, towardGoal * 170, 0)
-		local aim = Vector3.new(target.X - body.pos.X, target.Y - body.pos.Y, 0)
-		local forward = body.fwd and Vector3.new(body.fwd.X, body.fwd.Y, 0)
-		if aim.Magnitude < 1 or not forward or forward.Magnitude < 0.1 then return false end
-		forward = forward.Unit
-		local right = Vector3.new(-forward.Y, forward.X, 0)
-		local angle = math.atan2(aim:Dot(right), aim:Dot(forward))
-		controls.steer = math.clamp(angle * 2.5, -1, 1)
-		controls.throttle = math.abs(angle) > 2.4 and -0.5 or 1
-		controls.handbrake = math.abs(angle) > 1.3
-		controls.boost = math.abs(angle) < 0.2 and ballDistance > 900 and (car.boost or 0) > 10
-		controls.jump = false
-		return true
-	end
 	local function driveBot(key, match, own, controls, label)
 		local bot = label == "practice" and getPracticeBot(key) or getBot(key)
 		botModule.drive(bot, match, own, controls)
 		local now = os.clock()
-		local idle = math.abs(tonumber(controls.throttle) or 0) < 0.05
-		if match.phase == "play" and idle then
-			idleSince[key] = idleSince[key] or now
-			if now - idleSince[key] > 2 and chaseBall(match, own, controls) then
-				if now - lastTelemetry > 2 then diagnostic(label .. " bot idle; chase fallback active") end
-			end
-		else
-			idleSince[key] = nil
-		end
 		if now - lastTelemetry > 2 then
 			lastTelemetry = now
 			diagnostic(label .. " phase=" .. tostring(match.phase) .. " mode=" .. tostring(bot.mode)
@@ -320,29 +290,25 @@ local function run()
 		Flag = "TurboSoccer_Pause",
 		Callback = function(value) paused = value == true; status(paused and "Bot paused" or "Bot resumed") end
 	})
-	BotTab:CreateSlider({
-		Name = "Bot skill",
-		Info = "Controls the game's decision timing and other bot behaviors.",
-		Range = {10, 100},
-		Increment = 5,
-		Suffix = "%",
-		CurrentValue = 60,
-		Flag = "TurboSoccer_Skill",
-		Callback = function(value) skill = math.clamp((tonumber(value) or 60) / 100, 0.1, 1); resetBot() end
-	})
-	BotTab:CreateSlider({
-		Name = "Target precision",
-		Info = "100% removes the bot's random aim offset. Car physics and decisions can still miss.",
-		Range = {0, 100},
-		Increment = 5,
-		Suffix = "%",
-		CurrentValue = 100,
-		Flag = "TurboSoccer_TargetPrecision",
-		Callback = function(value) aimPrecision = math.clamp((tonumber(value) or 100) / 100, 0, 1); resetBot() end
+	BotTab:CreateDropdown({
+		Name = "Difficulty",
+		Info = "Pro uses the game's highest skill and precise aim. The game bot handles throttle and steering.",
+		Options = {"Standard", "Competitive", "Pro"},
+		CurrentOption = {"Pro"},
+		MultipleOptions = false,
+		Flag = "TurboSoccer_Difficulty",
+		Callback = function(selection)
+			local chosen = type(selection) == "table" and selection[1] or selection
+			if difficulties[chosen] and difficulty ~= chosen then
+				difficulty = chosen
+				resetBot()
+				status("Difficulty: " .. chosen)
+			end
+		end
 	})
 	statusLabel = BotTab:CreateLabel("Waiting for a live match")
 	BotTab:CreateButton({Name = "Check match now", Callback = findSession})
-	BotTab:CreateParagraph({Title = "How it works", Content = "Uses the game's existing bot decisions for free practice and match controls. Match results are still decided by the server."})
+	BotTab:CreateParagraph({Title = "How it works", Content = "Pro is selected by default. The game's bot chooses throttle, steering, braking, boost and recovery each simulation tick. Physics and server decisions can still cause misses."})
 	SettingsTab:CreateSection("Session", false)
 	local function stop()
 		alive = false
