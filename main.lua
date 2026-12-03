@@ -76,11 +76,11 @@ local packages = RS:WaitForChild("Packages", 15)
 diagnostic(packages and "Packages found" or "Packages missing after 15 seconds")
 local alive = true
 local flags = {fish = false, hotspot = false, drops = false, rods = false, upgrades = false,
-	index = false, quest = false, bounty = false, trial = false, codes = false, antiAfk = false,
+	index = false, quest = false, bounty = false, trial = false, codes = false,
 	hatch = false, placeEggs = false, eggFreckle = false, eggScaled = false,
 	eggCrystal = false, eggGolden = false, eggRadiant = false,
 	boosts = false, boostLuck = false, boostUltraLuck = false, boostSpeed = false,
-	boostCoins = false, saddles = false, saddleEquip = false}
+	boostCoins = false, saddles = false}
 local settingsFile = "DragonFishingSettings.json"
 local savedSettings = env.DragonFishingSettings
 if type(readfile) == "function" then
@@ -120,7 +120,6 @@ local function saveSettings()
 end
 local last = {}
 local statusDisplay
-local idleConnection
 local dropConnection
 local Rayfield
 local session = {}
@@ -128,7 +127,6 @@ local function stop(keepDiagnostic)
     if not alive then return end
     alive = false
     for key in pairs(flags) do flags[key] = false end
-    if idleConnection then idleConnection:Disconnect() end
     if dropConnection then dropConnection:Disconnect() end
     if Rayfield then pcall(Rayfield.Destroy, Rayfield) end
     if not keepDiagnostic and diagnosticGui then diagnosticGui:Destroy() end
@@ -137,7 +135,6 @@ end
 session.stop, session.flags = stop, flags
 env.DragonFishingHelper = session
 activeStop = stop
-local antiAfkWarned = false
 local function status(message)
 	diagnostic(message)
 	if statusDisplay then pcall(statusDisplay.Set, statusDisplay, tostring(message)) end
@@ -147,7 +144,7 @@ local data, rodsGame, upgradesUtils, upgradeTrees, zonesSlice
 local tutorialUtils, indexUtils, questsGame, bountyBoards, bountyUtils
 local liveServices = {}
 local questService, bountyService, fishingService, rodsService, trialService
-local inventoryService, skyService, luckService, dropService, fishingSlice
+local ridingService, skyService, luckService, dropService, fishingSlice
 local liveServiceCount, catalogCount = 0, 0
 local discoveryBusy, discoveryAt, discoveryError = false, -math.huge, nil
 local discoverySummary
@@ -188,8 +185,9 @@ end
 local serviceMethods = {
     QuestService = {"getIslanderPosition", "getSpotPosition"},
     BountyService = {"getBoardPosition", "getStanding"},
-    FishingService = {"cast"}, RodsService = {"buyRod", "equipBest"},
-    TimeTrialService = {"start", "passRing"}, InventoryService = {"equipBest"},
+    FishingService = {"cast"}, RodsService = {"buyRod"},
+    TimeTrialService = {"start", "passRing"},
+    RidingService = {"isInClouds"},
     SkyEventService = {}, LuckTargetService = {"hitShowing"}, DropService = {},
     DataService = {}
 }
@@ -240,7 +238,8 @@ local function discoverLive(force)
         assert(tableCount > 0, "getgc(true) returned no tables; table enumeration is required")
         questService, bountyService = liveServices.QuestService, liveServices.BountyService
         fishingService, rodsService = liveServices.FishingService, liveServices.RodsService
-        trialService, inventoryService = liveServices.TimeTrialService, liveServices.InventoryService
+        trialService = liveServices.TimeTrialService
+        ridingService = liveServices.RidingService
         skyService, luckService, dropService = liveServices.SkyEventService, liveServices.LuckTargetService, liveServices.DropService
         liveServiceCount = 0
         for _ in pairs(liveServices) do liveServiceCount = liveServiceCount + 1 end
@@ -537,7 +536,6 @@ local function autoRods()
 		if rod.id and not owned[rod.id] and not rod.packOnly and type(rod.price) == "number" and rod.price > 0 and rod.price <= coins then
 			if buyRod(rod.id) then
 				status("Bought rod: " .. tostring(rod.name or rod.id))
-				if rodsService and rodsService.networker and rodsService.equipBest then pcall(rodsService.equipBest, rodsService) end
 			end
 			return
 		end
@@ -706,7 +704,7 @@ local function nearestSaddleStall()
 end
 local function autoSaddles()
 	if os.clock() < saddleRetryAt then return end
-	local owned, equipped = value("saddles.owned"), value("saddles.equipped")
+	local owned = value("saddles.owned")
 	local diamonds = value("diamonds")
 	if type(owned) ~= "table" or type(diamonds) ~= "number" then return end
 	local bestOwned, bestSpeed
@@ -714,11 +712,6 @@ local function autoSaddles()
 		if owned[saddle.id] and (not bestOwned or saddle.speed > bestSpeed) then
 			bestOwned, bestSpeed = saddle, saddle.speed
 		end
-	end
-	if flags.saddleEquip and bestOwned and equipped ~= bestOwned.id then
-		if fire("SaddleService", "equip", bestOwned.id) then status("Equipping " .. bestOwned.id .. " saddle") end
-		saddleRetryAt = os.clock() + 5
-		return
 	end
 	local candidate
 	for _, saddle in ipairs(saddleCatalog) do
@@ -878,14 +871,13 @@ runTrial = function()
 		local ok, err = pcall(function()
 			local course = candidate.course
 			local equipped = value("equipped")
-			if type(equipped) == "table" and #equipped == 0 then
-				if inventoryService and type(inventoryService.equipBest) == "function" then
-					pcall(inventoryService.equipBest, inventoryService)
-					task.wait(0.3)
-				else
-					status("Equip a dragon before starting a time trial")
-					return
-				end
+			if type(equipped) ~= "table" then
+				status("Player equipment data is still loading; trial will retry")
+				return
+			end
+			if #equipped == 0 then
+				status("Equip a dragon before starting a time trial")
+				return
 			end
 			local perchPart = candidate.model and candidate.model:FindFirstChild("Perch")
 			local humanoid = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
@@ -895,12 +887,41 @@ runTrial = function()
 				return
 			end
 			status("At " .. tostring(course.id) .. " start; starting trial")
-			task.wait(0.8)
+			local settleDeadline = os.clock() + 3
+			repeat
+				task.wait(0.1)
+				part = root()
+			until not alive or not part or not ridingService or not ridingService.isFloating or os.clock() >= settleDeadline
 			if not alive then return end
+			if not part or (part.Position - course.perch.Position).Magnitude > 40 then
+				status("Trial travel did not hold near the perch; retry after landing")
+				return
+			end
+			if ridingService and ridingService.isFloating then
+				status("Still in clouds at trial perch; land on the island first")
+				return
+			end
+			local ready = value("equipped")
+			if type(ready) ~= "table" or #ready == 0 then
+				status("Dragon became unequipped before the trial could start")
+				return
+			end
+			if ridingService and not ridingService.mountKey then
+				status("Riding client has no usable dragon mount; equip a dragon and retry")
+				return
+			end
 			service:start(course.id)
 			local deadline = os.clock() + 12
 			while alive and os.clock() < deadline and not (service.flight and service.flight.mode == "flying") do task.wait(0.1) end
-			if not alive or not service.flight or service.flight.mode ~= "flying" then status("Trial start rejected; check dragon, unlocked zone, and game message") return end
+			if not alive then return end
+			if not service.flight then
+				status("Game declined trial start (" .. tostring(course.id) .. "); check the game's message and stand on the perch")
+				return
+			end
+			if service.flight.mode ~= "flying" then
+				status("Trial began, but flight stayed in " .. tostring(service.flight.mode) .. " mode")
+				return
+			end
 			local flight = service.flight
 			trialService = service
 			flight.mode = "hover"
@@ -1000,12 +1021,11 @@ addToggle(FishingTab, "fish", "Auto fish", "Casts free equipped lines; the game 
 addToggle(FishingTab, "hotspot", "Auto TP to best luck spot", "Prioritizes active Storm Eye (1.5x), then ordinary hotspots (1.25x).")
 addToggle(FishingTab, "drops", "Auto collect drops", "Moves within pickup range of your landed drops and collects them.")
 ProgressTab:CreateSection("Purchases and claims", false)
-addToggle(ProgressTab, "rods", "Auto buy rods", "Buys affordable coin rods and equips the best owned rods.")
+addToggle(ProgressTab, "rods", "Auto buy rods", "Buys affordable coin rods.")
 addToggle(ProgressTab, "upgrades", "Auto buy upgrades", "Buys affordable unlocked upgrades.")
 addToggle(ProgressTab, "index", "Auto claim index", "Claims available index steps.")
 ProgressTab:CreateSection("Saddles", false)
 addToggle(ProgressTab, "saddles", "Auto buy better saddles", "Buys one faster saddle at a time with diamonds within your price and reserve limits.")
-addToggle(ProgressTab, "saddleEquip", "Equip fastest owned saddle", "When Auto buy better saddles runs, equips the fastest saddle you own.")
 ProgressTab:CreateSlider({
 	Name = "Maximum saddle price",
 	Info = "Only buy saddles priced at or below this many diamonds.",
@@ -1073,28 +1093,11 @@ CodesTab:CreateParagraph({
 	Title = "Code list",
 	Content = "The exported client does not contain valid codes. Paste codes from the game's announcements here."
 })
-SettingsTab:CreateSection("Idle and session", false)
+SettingsTab:CreateSection("Session", false)
 addButton(SettingsTab, "Refresh game discovery", function()
     task.spawn(function() discoverLive(true); resolveRemotes() end)
 end, "Rescan loaded client services and callable player data.")
-addToggle(SettingsTab, "antiAfk", "Anti AFK", "Sends a virtual input only when Roblox reports you idle.")
 statusDisplay = SettingsTab:CreateLabel("Ready. Enable the features you want.")
-idleConnection = player.Idled:Connect(function()
-	if not alive or not flags.antiAfk then return end
-	local ok, err = pcall(function()
-		local virtualUser = game:GetService("VirtualUser")
-		virtualUser:CaptureController()
-		local camera = WS.CurrentCamera
-		virtualUser:ClickButton2(Vector2.new(0, 0), camera and camera.CFrame or CFrame.new())
-	end)
-	if ok then
-		antiAfkWarned = false
-		status("Anti AFK input sent")
-	elseif not antiAfkWarned then
-		antiAfkWarned = true
-		status("Anti AFK input unavailable: " .. tostring(err))
-	end
-end)
 addButton(SettingsTab, "Stop and close", stop)
 SettingsTab:CreateParagraph({
 	Title = "Notes",
