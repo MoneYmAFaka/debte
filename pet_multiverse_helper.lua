@@ -156,6 +156,9 @@ local function position(v)
 end
 local travelUntil,travelOwner=0,nil
 local hatchBusy=false
+local activeQuest,questOrigin,questCharacter=nil,nil,nil
+local questStayPosition,questStayCharacter=nil,nil
+local questResumeAt=0
 local function approach(target,mode,owner,range)
     if not alive or hatchBusy then return false end
     local character=player.Character
@@ -163,6 +166,10 @@ local function approach(target,mode,owner,range)
     if travelOwner and travelOwner~=owner and os.clock()<travelUntil then return false end
     if (part.Position-p).Magnitude<=(range or options.radius) then return true end
     if mode~="Teleport" then return false end
+    if owner=="quest" and activeQuest and not questOrigin then
+        questOrigin=part.CFrame
+        questCharacter=character
+    end
     travelOwner,travelUntil=owner,os.clock()+2
     part.CFrame=CFrame.new(p+Vector3.new(0,3,0)); part.AssemblyLinearVelocity=Vector3.zero
     task.wait(0.5)
@@ -662,6 +669,77 @@ local function useItem(kind)
     request("FireData","UseItem",name)
 end
 local bestAreaReportAt=-math.huge
+local function questCompleted(previous,runeSnapshot)
+    if previous.source=="rune" then
+        return type(runeSnapshot)=="table" and
+            (runeSnapshot.RewardClaimed==true or
+                (type(runeSnapshot.QuestIndex)=="number" and runeSnapshot.QuestIndex~=previous.index))
+    end
+    local list
+    if previous.source=="rank" then
+        list=(data.RankRewards or {}).Quests
+    elseif previous.source=="season" then
+        local column=(seasonState.Quests or {})[previous.column]
+        list=column and column.List
+    end
+    if type(list)~="table" then return false end
+    local old=list[previous.index]
+    if type(old)=="table" and tostring(old.Id or old.Type or old.Kind or "")==previous.id
+        and tonumber(old.Target)==previous.target then
+        return (tonumber(old.Progress) or 0)>=previous.target
+    end
+    for _,q in ipairs(list) do
+        if tostring(q.Id or q.Type or q.Kind or "")==previous.id
+            and tonumber(q.Target)==previous.target
+            and (tonumber(q.Progress) or 0)<previous.target then return false end
+    end
+    return true
+end
+local function selectQuest(source,index,q,column,runeSnapshot)
+    local id=q and tostring(q.Id or q.Type or q.Kind or "")
+    local target=q and (tonumber(q.Target) or 0)
+    local progress=q and (tonumber(q.Progress) or 0)
+    local key=q and (source..":"..tostring(column or "")..":"..tostring(index)..":"..id..":"..tostring(target))
+    if activeQuest and (key~=activeQuest.key or progress<activeQuest.progress) then
+        local completed=(key==activeQuest.key and progress<activeQuest.progress)
+            or questCompleted(activeQuest,runeSnapshot)
+        local kind=activeQuest.kind
+        local isBreak=kind:find("Break",1,true) or kind=="EarnDiamonds"
+        local shouldReturn=completed and questOrigin and not isBreak
+        if completed and hatchBusy and (shouldReturn or isBreak and questStayPosition) then return false end
+        local returnPosition,returnCharacter=questOrigin,questCharacter
+        local stayPosition,stayCharacter=questStayPosition,questStayCharacter
+        activeQuest,questOrigin,questCharacter=nil,nil,nil
+        questStayPosition,questStayCharacter=nil,nil
+        if completed and isBreak then
+            local part=root()
+            if stayPosition and part and player.Character==stayCharacter then
+                part.CFrame=stayPosition
+                part.AssemblyLinearVelocity=Vector3.zero
+            end
+            travelOwner,travelUntil="quest-return",os.clock()+7
+            questResumeAt=os.clock()+7
+            status("Break quest complete; staying in the farming area")
+            return false
+        end
+        if shouldReturn then
+            local part=root()
+            if part and player.Character==returnCharacter then
+                part.CFrame=returnPosition
+                part.AssemblyLinearVelocity=Vector3.zero
+                travelOwner,travelUntil="quest-return",os.clock()+7
+                questResumeAt=os.clock()+7
+                status("Quest complete; returned to your previous area")
+                return false
+            end
+        end
+    end
+    if q then
+        activeQuest={key=key,source=source,index=index,column=column,id=id,
+            kind=tostring(q.Type or q.Kind or q.Id or ""),target=target,progress=progress}
+    end
+    return true
+end
 local function questAction(q)
     local kind=q.Type or q.Kind or ""
     if kind:find("Hatch") then hatch(q.EggName or bestZone().EggName,"Teleport","quest")
@@ -719,6 +797,7 @@ local function claimRank()
 end
 local function doQuest()
     claimRank()
+    if os.clock()<questResumeAt then return end
     if options.quest:sub(1,7)=="Season:" then
         if os.clock()-seasonAt>15 then
             seasonAt=os.clock(); local s=request("RequestSeasonPass","GetState")
@@ -736,12 +815,14 @@ local function doQuest()
             end
         end
         local state=(seasonState.Quests or {})[column]
-        for _,q in ipairs(state and state.List or {}) do
+        for index,q in ipairs(state and state.List or {}) do
             if (q.Progress or 0)<(q.Target or 0) then
+                if not selectQuest("season",index,q,column) then return end
                 objective=column..": "..tostring(q.Text or q.Type or q.Id).." "..tostring(q.Progress or 0).."/"..tostring(q.Target)
                 display(); questAction(q); return
             end
         end
+        if not selectQuest("season",nil,nil,column) then return end
         objective=column.." challenges complete; waiting for reset"; display(); return
     end
     if options.quest=="Rune questline" then
@@ -751,26 +832,42 @@ local function doQuest()
             if target and approach(target,"Teleport","quest",14) then s=request("RequestRuneQuest","GetSnapshot") end
         end
         if type(s)~="table" or not s.Ok then status("Rune quest snapshot unavailable"); return end
-        if s.RewardClaimed then objective="Rune questline complete (one time)"; display(); return end
+        if s.RewardClaimed then
+            if not selectQuest("rune",nil,nil,nil,s) then return end
+            objective="Rune questline complete (one time)"; display(); return
+        end
         if not s.Accepted then
+            selectQuest("rune",nil,nil,nil,s)
             if target and approach(target,"Teleport","quest",14) then request("RequestRuneQuest","Accept") end
             return
         end
         local q=(rune.Quests or {})[s.QuestIndex]; if not q then return end
+        if not selectQuest("rune",s.QuestIndex,q,nil,s) then return end
         objective=(q.Id or "Rune")..": "..tostring(s.Progress or 0).."/"..tostring(q.Target); display()
         if s.Complete then
+            if activeQuest and (activeQuest.kind:find("Break",1,true) or activeQuest.kind=="EarnDiamonds")
+                and not questStayPosition then
+                local part=root()
+                if part then questStayPosition,questStayCharacter=part.CFrame,player.Character end
+            end
             if target and approach(target,"Teleport","quest",14) then request("RequestRuneQuest",s.FinalQuest and "Claim" or "Advance") end
         else questAction(q) end
         return
     end
-    local quests=(data.RankRewards or {}).Quests or {}; local chosen
-    for _,q in ipairs(quests) do
-        if (q.Progress or 0)<(q.Target or 0) and (options.quest=="Auto" or options.quest==(q.Type or q.Id)) then chosen=q; break end
+    local quests=(data.RankRewards or {}).Quests or {}; local chosen,chosenIndex
+    for index,q in ipairs(quests) do
+        if (q.Progress or 0)<(q.Target or 0) and (options.quest=="Auto" or options.quest==(q.Type or q.Id)) then
+            chosen,chosenIndex=q,index; break
+        end
     end
     if chosen then
+        if not selectQuest("rank",chosenIndex,chosen) then return end
         objective=tostring(chosen.Text or chosen.Type or chosen.Id).."  "..tostring(chosen.Progress or 0).."/"..tostring(chosen.Target or 0)
         display(); questAction(chosen)
-    else objective="Waiting for matching rank quest"; display() end
+    else
+        if not selectQuest("rank",nil,nil) then return end
+        objective="Waiting for matching rank quest"; display()
+    end
 end
 status("Loading Arrayfield UI")
 local uiDone,Rayfield,uiError=false,nil,nil
@@ -798,7 +895,15 @@ local Rewards=Window:CreateTab("Rewards")
 local Settings=Window:CreateTab("Settings")
 local function toggle(tab,key,name,info)
     tab:CreateToggle({Name=name,Info=info,CurrentValue=flags[key],Flag="PM_"..key,
-        Callback=function(v) flags[key]=v==true; save() end})
+        Callback=function(v)
+            flags[key]=v==true
+            if key=="quest" and not flags.quest then
+                activeQuest,questOrigin,questCharacter=nil,nil,nil
+                questStayPosition,questStayCharacter=nil,nil
+                questResumeAt=0
+            end
+            save()
+        end})
 end
 local function input(tab,key,name,lo,hi)
     tab:CreateInput({Name=name,PlaceholderText=tostring(options[key]),OnEnter=true,RemoveTextAfterFocusLost=false,
@@ -873,7 +978,7 @@ local questControl=dropdown(Quests,"quest","Priority quest",questNames)
 toggle(Quests,"items","Allow quest item use","Uses only the item entered below, one at a time.")
 Quests:CreateInput({Name="Allowed quest item name",PlaceholderText=options.item~="" and options.item or "Exact item name",OnEnter=true,
     RemoveTextAfterFocusLost=false,Callback=function(v) options.item=tostring(v):match("^%s*(.-)%s*$"); save() end})
-Quests:CreateParagraph({Title="Objectives",Content="Hatching, breakables, area unlocks, wheel spins and selected item use are supported. Minigames and pet conversion objectives pause for manual play."})
+Quests:CreateParagraph({Title="Objectives",Content="After a quest that needed travel, return to your previous spot. Break quests leave you in the farming area. Minigames and pet conversion need manual play."})
 Pets:CreateSection("Eggs",false)
 toggle(Pets,"hatch","Auto hatch","Nearby uses the closest unlocked egg within 24 studs. Teleport uses the selected egg; both can run alongside quests.")
 dropdown(Pets,"hatchMode","Hatch mode",{"Nearby","Teleport"})
