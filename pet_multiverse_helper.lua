@@ -42,14 +42,15 @@ popup.TextSize = 13; popup.TextWrapped = true; popup.TextXAlignment = Enum.TextX
 popup.TextYAlignment = Enum.TextYAlignment.Top; popup.Parent = gui
 local corner=Instance.new("UICorner"); corner.CornerRadius=UDim.new(0,8); corner.Parent=popup
 local latest, objective = "Starting", "Quest automation off"
-local function display() if popup.Parent then popup.Text = "Pet Multiverse\n" .. objective .. "\n" .. latest end end
+local function display()
+    local text="Pet Multiverse\n"..objective.."\n"..latest
+    if popup.Parent and popup.Text~=text then popup.Text=text end
+end
 local function status(s) latest = tostring(s); print("[Pet Multiverse] " .. latest); display() end
 local flags = {drops=false, areas=false, quest=false, hatch=false, equip=false,
-    gifts=false, daily=false, chests=false, wheel=false, antiAfk=false, items=false,
-    keyChests=false, petSpeed=false}
-local options = {egg="", hatchCount="1", quest="Auto", hatchMode="Nearby", chestMode="Nearby", wheelMode="Nearby",
-    dropMode="Global magnet", speed=1, radius=25, interval=5, dropInterval=1,
-    reserve=0, item="", wheel="", popup=true}
+    gifts=false, daily=false, chests=false, wheel=false, keyChests=false}
+local options = {egg="", hatchCount="1", quest="Auto", hatchMode="Nearby",
+    speedMode="Fast", interval=5, wheel="", popup=true}
 local settingsPath = "PetMultiverseSettings.json"
 local saved = env.PetMultiverseSettings
 if type(readfile)=="function" then
@@ -58,15 +59,14 @@ if type(readfile)=="function" then
 end
 if type(saved)=="table" then
     for k,v in pairs(type(saved.flags)=="table" and saved.flags or {}) do if flags[k]~=nil and type(v)=="boolean" then flags[k]=v end end
-    for k,v in pairs(type(saved.options)=="table" and saved.options or {}) do if type(v)==type(options[k]) then options[k]=v end end
+    for k,v in pairs(type(saved.options)=="table" and saved.options or {}) do if options[k]~=nil and type(v)==type(options[k]) then options[k]=v end end
 end
 local function number(v, default, lo, hi)
     v=tonumber(v); if not v or v~=v or math.abs(v)==math.huge then return default end
     return math.clamp(v,lo,hi)
 end
-options.speed=number(options.speed,1,0.1,10); options.radius=number(options.radius,25,5,100)
-options.interval=number(options.interval,5,3,60); options.reserve=number(options.reserve,0,0,1e18)
-options.dropInterval=number(options.dropInterval,1,0.5,5)
+if options.speedMode~="Fast" and options.speedMode~="Super Fast" then options.speedMode="Fast" end
+options.interval=number(options.interval,5,3,60)
 popup.Visible=options.popup
 local fileWarning=false
 local function save()
@@ -83,6 +83,11 @@ local functions=assert(server:WaitForChild("Functions",10),"Functions missing")
 local events=assert(server:WaitForChild("Events",10),"Events missing")
 local configFolder=assert(server:WaitForChild("Modules",10),"Config modules missing")
 local requestBusy={}
+local requestThreads={}
+table.insert(cleanupHooks,function()
+    for thread in pairs(requestThreads) do pcall(task.cancel,thread) end
+    table.clear(requestThreads)
+end)
 local function request(name,...)
     if not alive then return nil,"stopped" end
     local r=functions:FindFirstChild(name)
@@ -90,11 +95,13 @@ local function request(name,...)
     if requestBusy[name] then return nil,"busy" end
     requestBusy[name]=true
     local args=table.pack(...); local done,result,err=false,nil,nil
-    task.spawn(function()
+    local worker=coroutine.create(function()
         local ok,a,b=pcall(r.InvokeServer,r,table.unpack(args,1,args.n))
         if ok then result,err=a,b else err=a end
-        done=true; requestBusy[name]=nil
+        done=true; requestBusy[name]=nil; requestThreads[coroutine.running()]=nil
     end)
+    requestThreads[worker]=true
+    task.spawn(worker)
     local deadline=os.clock()+12
     while alive and not done and os.clock()<deadline do task.wait(0.05) end
     if not alive then return nil,"stopped" end
@@ -147,6 +154,13 @@ if events:FindFirstChild("Zones") then connect(events.Zones.OnClientEvent,functi
     if type(v)=="string" then data.Zones=data.Zones or {}; data.Zones[v]=true end
 end) end
 local function root() return player.Character and player.Character:FindFirstChild("HumanoidRootPart") end
+local function moveCharacter(character,part,target)
+    if not alive or player.Character~=character or not character.Parent or not part:IsDescendantOf(character) then return false end
+    character:PivotTo(target*part.CFrame:ToObjectSpace(character:GetPivot()))
+    part.AssemblyLinearVelocity=Vector3.zero
+    part.AssemblyAngularVelocity=Vector3.zero
+    return true
+end
 local function position(v)
     if typeof(v)=="Vector3" then return v end
     if typeof(v)~="Instance" then return nil end
@@ -161,20 +175,26 @@ local questStayPosition,questStayCharacter=nil,nil
 local questResumeAt=0
 local function approach(target,mode,owner,range)
     if not alive or hatchBusy then return false end
+    if owner=="quest" and not flags.quest then return false end
+    if owner=="hatch" and (not flags.hatch or flags.quest) then return false end
+    if (owner=="wheel" or owner=="chests") and (not flags[owner] or flags.quest) then return false end
     local character=player.Character
     local p,part=position(target),root(); if not p or not part then return false end
     if travelOwner and travelOwner~=owner and os.clock()<travelUntil then return false end
-    if (part.Position-p).Magnitude<=(range or options.radius) then return true end
+    if (part.Position-p).Magnitude<=(range or 25) then return true end
     if mode~="Teleport" then return false end
     if owner=="quest" and activeQuest and not questOrigin then
         questOrigin=part.CFrame
         questCharacter=character
     end
     travelOwner,travelUntil=owner,os.clock()+2
-    part.CFrame=CFrame.new(p+Vector3.new(0,3,0)); part.AssemblyLinearVelocity=Vector3.zero
+    if not moveCharacter(character,part,CFrame.new(p+Vector3.new(0,3,0))) then return false end
     task.wait(0.5)
-    return alive and player.Character==character and root()==part
-        and (part.Position-p).Magnitude<=(range or options.radius)
+    return alive and (owner~="quest" or flags.quest)
+        and (owner~="hatch" or flags.hatch and not flags.quest)
+        and ((owner~="wheel" and owner~="chests") or flags[owner] and not flags.quest)
+        and player.Character==character and root()==part
+        and (part.Position-p).Magnitude<=(range or 25)
 end
 local clientTables={}
 local eggDiscoveryError=nil
@@ -209,40 +229,31 @@ local function eggGuiFor(handler)
             and value:IsDescendantOf(playerGui) then return value end
     end
 end
-local discoveryAt=-math.huge
+local discoveryAt,discoveryBusy=-math.huge,false
 local function discover()
-    if not alive or os.clock()-discoveryAt<5 then return end
+    if not alive or discoveryBusy or os.clock()-discoveryAt<5 then return end
     discoveryAt=os.clock()
     if not eggGuiFor(clientTables.eggs) then clientTables.eggs=nil end
+    if clientTables.eggs and clientTables.zones and clientTables.breakableRecords then return end
     if type(getgc)~="function" then
         eggDiscoveryError="Live module discovery requires getgc; no uninitialized module will be invoked"
         return
     end
+    discoveryBusy=true
     local ok,objects=pcall(getgc,true)
+    discoveryBusy=false
     if not ok or type(objects)~="table" then
         eggDiscoveryError="Live module discovery failed: "..tostring(objects)
         return
     end
-    local itemScore=-1
+    discoveryBusy=true
     local visited=0
     for _,value in pairs(objects) do
-        if not alive then return end
+        if not alive then discoveryBusy=false; return end
         if type(value)=="table" then
             if eggGuiFor(value) then
                 clientTables.eggs=value
                 eggDiscoveryError=nil
-            end
-            if type(rawget(value,"GetItemAmount"))=="function"
-                and type(rawget(value,"FindItem"))=="function" then
-                local score=0
-                for _,items in pairs(upvalues(value.GetItemAmount) or {}) do
-                    if type(items)=="table" then
-                        for _,item in pairs(items) do
-                            if type(item)=="table" and type(rawget(item,"Amount"))=="number" then score=score+1 end
-                        end
-                    end
-                end
-                if score>itemScore then clientTables.items=value; itemScore=score end
             end
             if type(rawget(value,"Owns"))=="table" and rawget(value,"Run")==true
                 and type(rawget(value,"UnlockZone"))=="function" then clientTables.zones=value end
@@ -264,16 +275,12 @@ local function discover()
         visited=visited+1
         if visited%2000==0 then task.wait() end
     end
+    discoveryBusy=false
     if not clientTables.eggs then
         eggDiscoveryError="Waiting for the game's initialized EggHandler (EggGui upvalue unavailable)"
     end
 end
 discover()
-local function amount(name)
-    local items=clientTables.items
-    if items then local ok,v=pcall(items.GetItemAmount,name); if ok then return tonumber(v) or 0 end end
-    return 0
-end
 local function ownsZone(k)
     return k=="" or (type(data.Zones)=="table" and data.Zones[k]==true)
         or (clientTables.zones and clientTables.zones.Owns[k]==true)
@@ -422,69 +429,61 @@ local function buyArea()
     end
     table.sort(list,function(a,b) return (a.info.Order or 0)<(b.info.Order or 0) end)
     local nextArea=list[1]
-    if nextArea and currencyBalance(nextArea.info.Price[1])-options.reserve>=nextArea.info.Price[2] then
+    if nextArea and currencyBalance(nextArea.info.Price[1])>=nextArea.info.Price[2] then
         fire("Zones",nextArea.id); status("Requested area: "..nextArea.id)
     end
 end
-local dropReportAt=-math.huge
+-- The game owns pickup animation, batching, validation, and rewards.
 local originalUltraMagnet=player:GetAttribute("UltraMagnet")
 local appliedUltraMagnet=false
 local function setGlobalMagnet(enabled)
     if enabled then
-        if not appliedUltraMagnet and player:GetAttribute("UltraMagnet")~=true then
+        if player:GetAttribute("UltraMagnet")~=true then
             originalUltraMagnet=player:GetAttribute("UltraMagnet")
-            player:SetAttribute("UltraMagnet",true)
             appliedUltraMagnet=true
-            status("Global magnet enabled locally; verify that rewards increase")
+            player:SetAttribute("UltraMagnet",true)
         end
     elseif appliedUltraMagnet then
+        appliedUltraMagnet=false
         if player:GetAttribute("UltraMagnet")==true then
             player:SetAttribute("UltraMagnet",originalUltraMagnet)
         end
-        appliedUltraMagnet=false
     end
 end
+connect(player:GetAttributeChangedSignal("UltraMagnet"),function()
+    if flags.drops then setGlobalMagnet(true) end
+end)
 table.insert(cleanupHooks,function() setGlobalMagnet(false) end)
-local function collect(maxDistance,owner)
-    if flags.drops and options.dropMode=="Global magnet" then return false end
-    local part=root(); if not part then return false end
-    local best,dist,total= nil,nil,0
-    for _,name in ipairs({"Lootbags","Orbs"}) do local f=WS:FindFirstChild(name)
-        if f then for _,v in ipairs(f:GetChildren()) do local p=position(v)
-            if p then
-                total=total+1
-                local d=(p-part.Position).Magnitude
-                if (not maxDistance or d<=maxDistance) and (not dist or d<dist) then best,dist=v,d end
+local speedModes={Fast=2,["Super Fast"]=4}
+local originalSpeed=player:GetAttribute("PetSpeedBoost")
+local appliedSpeed=nil
+local function setPetSpeed(enabled)
+    if enabled then
+        local desired=speedModes[options.speedMode]-1
+        if player:GetAttribute("PetSpeedBoost")~=desired then
+            if appliedSpeed==nil or player:GetAttribute("PetSpeedBoost")~=appliedSpeed then
+                originalSpeed=player:GetAttribute("PetSpeedBoost")
             end
-        end end
-    end
-    if not best then
-        if os.clock()-dropReportAt>15 then
-            dropReportAt=os.clock()
-            status(total>0 and "Drops are outside the current quest area" or "No active lootbags or orbs found")
+            appliedSpeed=desired
+            player:SetAttribute("PetSpeedBoost",desired)
         end
-        return false
+    elseif appliedSpeed~=nil then
+        local last=appliedSpeed
+        appliedSpeed=nil
+        if player:GetAttribute("PetSpeedBoost")==last then player:SetAttribute("PetSpeedBoost",originalSpeed) end
     end
-    local moved=dist>8
-    if approach(best,"Teleport",owner or "drops",8) then
-        -- The game's client collects after the orb or bag reaches the player.
-        -- Give its Heartbeat pickup and server request time to run before moving again.
-        if moved then task.wait(0.8) end
-        if os.clock()-dropReportAt>15 then
-            dropReportAt=os.clock()
-            status("Drop pickup active: "..total.." visible")
-        end
-        return moved
-    end
-    return false
 end
+connect(player:GetAttributeChangedSignal("PetSpeedBoost"),function() setPetSpeed(true) end)
+table.insert(cleanupHooks,function() setPetSpeed(false) end)
+setGlobalMagnet(flags.drops)
+setPetSpeed(true)
 local chestState,chestFetched={},-math.huge
 local cooldown={}
 local function refreshChests()
     if os.clock()-chestFetched>30 then chestFetched=os.clock(); local s=request("RequestChestReward","Snapshot")
         if type(s)=="table" then chestState=s end end
 end
-local function openChests(mode,owner,keysOnly)
+local function openChests(owner,keysOnly)
     refreshChests()
     for id,c in pairs(chestState.Chests or {}) do
         local key=c.Requirement=="Key"
@@ -494,8 +493,15 @@ local function openChests(mode,owner,keysOnly)
         if c.Requirement=="Volcano" and not chestState.HasVolcano then eligible=false end
         local nextAt=math.max(tonumber((chestState.Cooldowns or {})[id]) or 0,cooldown[id] or 0)
         if eligible and c.Requirement~="Daily" and WS:GetServerTimeNow()>=nextAt then
-            local target=WS:FindFirstChild(c.PartName or "",true)
-            if target and approach(target,mode,owner,12) then
+            local folder=WS:FindFirstChild("ChestRewards")
+            local target
+            if key then
+                local model=folder and folder:FindFirstChild(c.ModelName or "")
+                target=model and (model:IsA("Model") and model.PrimaryPart or model)
+            else
+                target=(folder and folder:FindFirstChild(c.PartName or "",true)) or WS:FindFirstChild(c.PartName or "",true)
+            end
+            if target and approach(target,"Teleport",owner,12) then
                 if key then local n=request("RequestChestReward","KeyCount",id)
                     if type(n)=="table" then n=n.Amount or n.Count end
                     if type(n)~="number" or n<1 then cooldown[id]=WS:GetServerTimeNow()+60; return end
@@ -508,7 +514,7 @@ local function openChests(mode,owner,keysOnly)
                 end
                 cooldown[id]=WS:GetServerTimeNow()+30
                 if type(result)=="table" then
-                    cooldown[id]=result.NextClaimAt or cooldown[id]
+                    cooldown[id]=number(result.NextClaimAt,cooldown[id],0,1e18)
                     status("Chest "..id..": "..tostring(result.Status))
                 end
                 return
@@ -516,12 +522,12 @@ local function openChests(mode,owner,keysOnly)
         end
     end
 end
-local function spin(mode,owner)
+local function spin(owner)
     local id=options.wheel; local c=(wheels.Wheels or {})[id]; if not c then return end
     local model=WS:FindFirstChild(c.ModelName,true)
     local target=model and (model:FindFirstChild(c.PadPartName,true) or model)
     if target and target:IsA("BasePart") then target=target.Position+target.CFrame.RightVector*10 end
-    if not target or not approach(target,mode,owner,25) then return end
+    if not target or not approach(target,"Teleport",owner,25) then return end
     local s=request("RequestSpinWheel","Enter",id)
     if type(s)=="table" and (tonumber(s.Tickets) or 0)>0 then
         local result=request("RequestSpinWheel","Spin",id,1)
@@ -548,6 +554,7 @@ local function claimDaily()
 end
 -- Keep the game's breakable origin; streamed zones may lack an Area part.
 local breakableOrigins={}
+local attackTarget,attackKind,attackId
 local function rememberBreakable(record)
     if type(record)=="table" and type(record.id)=="string" and type(record.origin)=="string" then
         breakableOrigins[record.id]=record
@@ -567,6 +574,7 @@ if breakableEvent and breakableEvent:IsA("RemoteEvent") then
         elseif action=="Respawn" then rememberBreakable(payload)
         elseif action=="Break" and type(payload)=="table" then
             breakableOrigins[payload[1]]=nil
+            if payload[1]==attackId then attackTarget=nil; attackId=nil end
         elseif action=="UnloadArea" or action=="UnloadAreas" then
             local removed={}
             if action=="UnloadArea" and type(payload)=="string" then removed[payload]=true
@@ -608,7 +616,6 @@ local function matchesArea(instance,area)
     end
     return false
 end
-local attackTarget,attackKind,attackId
 local attackAt,lastAttackReportAt=0,-math.huge
 local function attack(filter,area)
     local part=root(); if not part then return false end
@@ -646,27 +653,6 @@ local function attack(filter,area)
         lastAttackReportAt=os.clock(); status("Waiting for matching breakables to spawn")
     end
     return false
-end
-if breakableEvent and breakableEvent:IsA("RemoteEvent") then
-    connect(breakableEvent.OnClientEvent,function(action,payload)
-        if action=="Break" and type(payload)=="table" and payload[1]==attackId then
-            attackTarget=nil; attackId=nil
-        end
-    end)
-end
-local function useItem(kind)
-    if not flags.items then status("Quest needs an item; enable quest item use and select an item"); return end
-    local name=options.item
-    if name=="" or amount(name)<1 then status("Selected quest item unavailable"); return end
-    local item,category
-    if clientTables.items then item,category=clientTables.items.FindItem(name) end
-    if not item then return end
-    if kind:find("Potion") and category~="Potions" then status("Quest requires a potion"); return end
-    if kind=="UseFruits" and category~="Fruits" then status("Quest requires a fruit"); return end
-    if kind=="UseTNT" and name~="TNT" then status("Quest requires TNT"); return end
-    local tier=kind:match("T(%d+)")
-    if tier and not name:match(({["1"]=" I$",["2"]=" II$",["3"]=" III$",["4"]=" IV$",["5"]=" V$"})[tier] or "^$") then return end
-    request("FireData","UseItem",name)
 end
 local bestAreaReportAt=-math.huge
 local function questCompleted(previous,runeSnapshot)
@@ -714,8 +700,7 @@ local function selectQuest(source,index,q,column,runeSnapshot)
         if completed and isBreak then
             local part=root()
             if stayPosition and part and player.Character==stayCharacter then
-                part.CFrame=stayPosition
-                part.AssemblyLinearVelocity=Vector3.zero
+                moveCharacter(stayCharacter,part,stayPosition)
             end
             travelOwner,travelUntil="quest-return",os.clock()+7
             questResumeAt=os.clock()+7
@@ -725,8 +710,7 @@ local function selectQuest(source,index,q,column,runeSnapshot)
         if shouldReturn then
             local part=root()
             if part and player.Character==returnCharacter then
-                part.CFrame=returnPosition
-                part.AssemblyLinearVelocity=Vector3.zero
+                moveCharacter(returnCharacter,part,returnPosition)
                 travelOwner,travelUntil="quest-return",os.clock()+7
                 questResumeAt=os.clock()+7
                 status("Quest complete; returned to your previous area")
@@ -744,9 +728,9 @@ local function questAction(q)
     local kind=q.Type or q.Kind or ""
     if kind:find("Hatch") then hatch(q.EggName or bestZone().EggName,"Teleport","quest")
     elseif kind=="UnlockArea" then buyArea()
-    elseif kind=="SpinWheel" then spin("Teleport","quest")
-    elseif kind=="OpenKeyChests" then openChests("Teleport","quest",true)
-    elseif kind:find("Use") then useItem(kind)
+    elseif kind=="SpinWheel" then spin("quest")
+    elseif kind=="OpenKeyChests" then openChests("quest",true)
+    elseif kind:find("Use") then status("Quest needs manual item use: "..kind)
     elseif kind=="BreakBreakablesBestArea" then
         local best=bestZone()
         if attack(nil,best.Folder) then return end
@@ -775,9 +759,6 @@ local function questAction(q)
         end
         attack(nil,best.Folder)
     elseif kind:find("Break") or kind=="EarnDiamonds" or kind:find("Collect") then
-        if kind:find("Collect") or kind=="EarnDiamonds" then
-            if collect(nil,"quest") then return end
-        end
         if q.Area then
             local folder=WS:FindFirstChild("Areas")
             local area=folder and folder:FindFirstChild(areaFolder(q.Area))
@@ -897,6 +878,7 @@ local function toggle(tab,key,name,info)
     tab:CreateToggle({Name=name,Info=info,CurrentValue=flags[key],Flag="PM_"..key,
         Callback=function(v)
             flags[key]=v==true
+            if key=="drops" then setGlobalMagnet(flags.drops) end
             if key=="quest" and not flags.quest then
                 activeQuest,questOrigin,questCharacter=nil,nil,nil
                 questStayPosition,questStayCharacter=nil,nil
@@ -916,7 +898,11 @@ local function dropdown(tab,key,name,list)
         return tab:CreateDropdown({Name=name,Options=choices,CurrentOption={options[key]},MultipleOptions=false,
             Flag="PM_"..key,Callback=function(v)
                 local value=type(v)=="table" and v[1] or v
-                if type(value)=="string" and options[key]~=value then options[key]=value; save() end
+                if type(value)=="string" and table.find(choices,value) and options[key]~=value then
+                    options[key]=value
+                    if key=="speedMode" then setPetSpeed(true) end
+                    save()
+                end
             end})
     end
     local control=create()
@@ -958,13 +944,10 @@ local function dropdown(tab,key,name,list)
     end}
 end
 Farming:CreateSection("Farming",false)
-toggle(Farming,"drops","Auto collect drops","Global magnet uses the game's client magnet. Teleport uses normal pickup. Confirm distant rewards in game.")
-dropdown(Farming,"dropMode","Drop collection mode",{"Global magnet","Teleport"})
-input(Farming,"dropInterval","Drop scan interval in seconds (0.5–5)",0.5,5)
+toggle(Farming,"drops","Auto collect","Uses the game's long-range magnet for loaded orbs and loot bags. Chest reward bags collect through the game's own routine.")
 toggle(Farming,"areas","Auto buy areas","Buys the next affordable area in its required order.")
-input(Farming,"reserve","Keep this much area currency",0,1e18)
-toggle(Farming,"petSpeed","Apply pet speed","Changes the client pet movement boost. This affects visual movement.")
-input(Farming,"speed","Pet movement multiplier (0.1–10)",0.1,10)
+dropdown(Farming,"speedMode","Pet speed",{"Fast","Super Fast"})
+Farming:CreateParagraph({Title="Pet speed",Content="Fast applies 2x pet movement; Super Fast applies 4x. This changes client pet visuals, not server damage."})
 Quests:CreateSection("Quest automation",false)
 toggle(Quests,"quest","Auto quest","Prioritizes the selected rank objective or Rune questline. Rank objectives repeat when the game assigns them again.")
 local questNames={"Auto","Rune questline","Season:Hourly","Season:Daily","Season:Weekly"}
@@ -975,12 +958,9 @@ for _,q in ipairs((data.RankRewards or {}).Quests or {}) do
     local name=q.Type or q.Id; if name and not table.find(questNames,name) then table.insert(questNames,name) end
 end
 local questControl=dropdown(Quests,"quest","Priority quest",questNames)
-toggle(Quests,"items","Allow quest item use","Uses only the item entered below, one at a time.")
-Quests:CreateInput({Name="Allowed quest item name",PlaceholderText=options.item~="" and options.item or "Exact item name",OnEnter=true,
-    RemoveTextAfterFocusLost=false,Callback=function(v) options.item=tostring(v):match("^%s*(.-)%s*$"); save() end})
 Quests:CreateParagraph({Title="Objectives",Content="After a quest that needed travel, return to your previous spot. Break quests leave you in the farming area. Minigames and pet conversion need manual play."})
 Pets:CreateSection("Eggs",false)
-toggle(Pets,"hatch","Auto hatch","Nearby uses the closest unlocked egg within 24 studs. Teleport uses the selected egg; both can run alongside quests.")
+toggle(Pets,"hatch","Auto hatch","Nearby uses the closest unlocked egg within 24 studs. Teleport uses the selected egg. Pauses while Auto quest is enabled.")
 dropdown(Pets,"hatchMode","Hatch mode",{"Nearby","Teleport"})
 local hatchCountControl=dropdown(Pets,"hatchCount","Eggs per hatch",hatchChoices())
 local lastHatchLimit=hatchLimit()
@@ -995,17 +975,12 @@ toggle(Pets,"equip","Auto equip best pets","Uses the game's best-pet selection a
 Rewards:CreateSection("Available rewards",false)
 toggle(Rewards,"gifts","Auto claim gifts","Claims playtime gifts when ready.")
 toggle(Rewards,"daily","Auto claim daily reward","Claims the available daily reward through the game's daily reward request.")
-toggle(Rewards,"chests","Auto open chests","Claims eligible reward chests after checking cooldowns.")
-dropdown(Rewards,"chestMode","Chest mode",{"Nearby","Teleport"})
+toggle(Rewards,"chests","Auto TP to chests","Teleports to eligible chests and claims available rewards.")
 toggle(Rewards,"keyChests","Allow key chest spending","Allows one key per chest opening, including quest objectives.")
-toggle(Rewards,"wheel","Auto spin wheel","Uses available tickets, one spin per request.")
-dropdown(Rewards,"wheelMode","Wheel mode",{"Nearby","Teleport"})
+toggle(Rewards,"wheel","Auto TP to wheel","Teleports to the selected wheel and uses available tickets one at a time.")
 local wheelNames={}; for id in pairs(wheels.Wheels or {}) do table.insert(wheelNames,id) end; table.sort(wheelNames)
 if #wheelNames>0 then dropdown(Rewards,"wheel","Selected wheel",wheelNames) end
-Rewards:CreateParagraph({Title="Jobs",Content="No player jobs or job reward system was found in this export. Rank quest rewards are claimed by Auto quest."})
 Settings:CreateSection("Session",false)
-toggle(Settings,"antiAfk","Anti AFK","Uses virtual input when Roblox reports you idle.")
-input(Settings,"radius","Nearby distance",5,100)
 input(Settings,"interval","Action interval in seconds",3,60)
 Settings:CreateToggle({Name="Quest progress popup",CurrentValue=options.popup,Callback=function(v) options.popup=v==true; popup.Visible=options.popup; save() end})
 local function refresh()
@@ -1041,42 +1016,21 @@ local function refresh()
     options.quest=selected
 end
 Settings:CreateButton({Name="Refresh game data",Callback=function() receive(request("RequestInitialData")); refresh(); status("Game data refreshed") end})
-local originalSpeed=player:GetAttribute("PetSpeedBoost")
-local appliedSpeed=nil
-local function setPetSpeed(enabled)
-    if enabled then
-        if appliedSpeed==nil then originalSpeed=player:GetAttribute("PetSpeedBoost") end
-        appliedSpeed=options.speed-1
-        player:SetAttribute("PetSpeedBoost",appliedSpeed)
-    elseif appliedSpeed~=nil then
-        if player:GetAttribute("PetSpeedBoost")==appliedSpeed then
-            player:SetAttribute("PetSpeedBoost",originalSpeed)
-        end
-        appliedSpeed=nil
-    end
-end
-table.insert(cleanupHooks,function() setPetSpeed(false) end)
 Settings:CreateButton({Name="Stop and close",Callback=stop})
-connect(player.Idled,function()
-    if alive and flags.antiAfk then local ok,err=pcall(function()
-        local vu=game:GetService("VirtualUser"); vu:CaptureController(); vu:ClickButton2(Vector2.zero,WS.CurrentCamera.CFrame)
-    end); if not ok then status("Anti AFK unavailable: "..tostring(err)) end end
-end)
 local tasks={
-    {key="hatch",period=5,run=function() hatch(options.egg,options.hatchMode,"hatch") end},
-    {key="quest",period=5,run=doQuest},
-    {key="drops",period=1,run=function()
-        if options.dropMode=="Teleport" then collect(flags.quest and 40 or nil,"drops") end
+    {key="hatch",period=5,run=function()
+        if not flags.quest then hatch(options.egg,options.hatchMode,"hatch") end
     end},
+    {key="quest",period=5,run=doQuest},
     {key="areas",period=10,run=buyArea},
     {key="equip",period=15,run=function() request("FireData","EquipBestPets","") end},
     {key="gifts",period=5,run=claimGifts},
     {key="daily",period=30,run=claimDaily},
-    {key="chests",period=15,run=function() if not flags.quest then openChests(options.chestMode,"chests") end end},
-    {key="wheel",period=15,run=function() if not flags.quest then spin(options.wheelMode,"wheel") end end}
+    {key="chests",period=15,run=function() if not flags.quest then openChests("chests") end end},
+    {key="wheel",period=15,run=function() if not flags.quest then spin("wheel") end end}
 }
 refresh(); status("Loaded. Select features and enable their toggles.")
-local refreshAt=0
+local refreshAt=os.clock()
 local refreshBusy=false
 task.spawn(function()
     while alive do
@@ -1088,14 +1042,9 @@ task.spawn(function()
                 if not ok and alive then status("Refresh failed: "..tostring(err)) end
             end)
         end
-        setGlobalMagnet(flags.drops and options.dropMode=="Global magnet")
-        setPetSpeed(flags.petSpeed)
         if not flags.quest then objective="Quest automation off"; display() end
         for _,job in ipairs(tasks) do
-            local period=job.key=="drops" and options.dropInterval or math.max(job.period,options.interval)
-            if job.key=="hatch" and flags.quest and options.hatchMode=="Teleport" then
-                period=math.max(period,15)
-            end
+            local period=math.max(job.period,options.interval)
             -- Each feature has one worker. Travel stays paused during a hatch;
             -- other movement uses the ownership lease in approach().
             local busy=hatchBusy and job.key=="hatch"
@@ -1114,5 +1063,8 @@ task.spawn(function()
     end
 end)
 end
-local ok,err=xpcall(main,function(e) return debug.traceback(tostring(e),2) end)
+local ok,err=xpcall(main,function(e)
+    if debug and type(debug.traceback)=="function" then return debug.traceback(tostring(e),2) end
+    return tostring(e)
+end)
 if not ok then status("Startup error: "..tostring(err)); warn(err); stop() end
