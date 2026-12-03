@@ -488,12 +488,17 @@ local function openChests(mode,owner,keysOnly)
         local nextAt=math.max(tonumber((chestState.Cooldowns or {})[id]) or 0,cooldown[id] or 0)
         if eligible and c.Requirement~="Daily" and WS:GetServerTimeNow()>=nextAt then
             local target=WS:FindFirstChild(c.PartName or "",true)
-            if target and approach(target,mode,owner,16) then
+            if target and approach(target,mode,owner,12) then
                 if key then local n=request("RequestChestReward","KeyCount",id)
                     if type(n)=="table" then n=n.Amount or n.Count end
                     if type(n)~="number" or n<1 then cooldown[id]=WS:GetServerTimeNow()+60; return end
                 end
-                local result=request("RequestChestReward","Claim",id,1)
+                local result
+                if key then
+                    result=request("RequestChestReward","Claim",id,1)
+                else
+                    result=request("RequestChestReward","Claim",id)
+                end
                 cooldown[id]=WS:GetServerTimeNow()+30
                 if type(result)=="table" then
                     cooldown[id]=result.NextClaimAt or cooldown[id]
