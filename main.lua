@@ -1,4 +1,4 @@
--- Codex game router for Dragon Fishing, Turbo Soccer, and Pet Multiverse.
+-- Codex game router for Dragon Fishing, Turbo Soccer, Pet Multiverse, and Beatball.
 -- Paste the same main.lua loadstring in any supported game.
 local BASE_URL = "https://raw.githubusercontent.com/MoneYmAFaka/debte/refs/heads/main/"
 local env = (type(getgenv) == "function" and getgenv()) or _G
@@ -23,6 +23,12 @@ local function identifyGame()
         return "Dragon Fishing", "dragon_fishing.lua", "-- Dragon Fishing helper for Delta / Android", "DragonFishingHelper"
     end
     local storage = game:GetService("ReplicatedStorage")
+    local ai=storage:FindFirstChild("Ai")
+    local sim=storage:FindFirstChild("Sim")
+    if game.PlaceId==105452889569708 or (ai and ai:FindFirstChild("FootballAi")
+        and ai:FindFirstChild("SoccerAi") and sim and sim:FindFirstChild("Sim")) then
+        return "Beatball", "beatball_ai.lua", "-- Beatball AI helper", "BeatballAI"
+    end
     local source = storage:FindFirstChild("Source")
     local features = source and source:FindFirstChild("Features")
     local trials = features and features:FindFirstChild("TimeTrials")
