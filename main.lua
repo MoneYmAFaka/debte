@@ -1,4 +1,4 @@
--- Codex game router for Dragon Fishing, Turbo Soccer, Pet Multiverse, and Beatball.
+-- Codex game router for Dragon Fishing and Turbo Soccer.
 -- Paste the same main.lua loadstring in any supported game.
 local BASE_URL = "https://raw.githubusercontent.com/MoneYmAFaka/debte/refs/heads/main/"
 local env = (type(getgenv) == "function" and getgenv()) or _G
@@ -23,27 +23,11 @@ local function identifyGame()
         return "Dragon Fishing", "dragon_fishing.lua", "-- Dragon Fishing helper for Delta / Android", "DragonFishingHelper"
     end
     local storage = game:GetService("ReplicatedStorage")
-    local ai=storage:FindFirstChild("Ai")
-    local sim=storage:FindFirstChild("Sim")
-    if game.PlaceId==105452889569708 or (ai and ai:FindFirstChild("FootballAi")
-        and ai:FindFirstChild("SoccerAi") and sim and sim:FindFirstChild("Sim")) then
-        return "Beatball", "beatball_ai.lua", "-- Beatball AI helper", "BeatballAI"
-    end
     local source = storage:FindFirstChild("Source")
     local features = source and source:FindFirstChild("Features")
     local trials = features and features:FindFirstChild("TimeTrials")
     if trials and trials:FindFirstChild("TimeTrialServiceClient") then
         return "Dragon Fishing", "dragon_fishing.lua", "-- Dragon Fishing helper for Delta / Android", "DragonFishingHelper"
-    end
-    if game.PlaceId == 126699091768568 then
-        return "Pet Multiverse", "pet_multiverse_helper.lua", "-- Pet Multiverse helper", "PetMultiverseHelper"
-    end
-    local server = storage:FindFirstChild("Server")
-    local functions = server and server:FindFirstChild("Functions")
-    local modules = server and server:FindFirstChild("Modules")
-    if functions and functions:FindFirstChild("RequestInitialData")
-        and modules and modules:FindFirstChild("EggModule") then
-        return "Pet Multiverse", "pet_multiverse_helper.lua", "-- Pet Multiverse helper", "PetMultiverseHelper"
     end
     local shared = storage:FindFirstChild("Shared")
     local simulation = shared and shared:FindFirstChild("Sim")
