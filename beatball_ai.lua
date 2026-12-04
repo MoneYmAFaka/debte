@@ -21,6 +21,7 @@ local held,nextDecision,lastState,lastMatch=nil,0,nil,nil
 local lastTick,lastTickAt=nil,0
 local lastErrorAt=-math.huge
 local nearestSlot,nearestDistance,ballDistance=nil,nil,nil
+local predictionReader,decisionState=nil,nil
 local function status(message)
     if message~=lastStatus then print("[Beatball AI] "..message);lastStatus=message end
     if statusLabel and statusLabel.Parent then statusLabel.Text=message end
@@ -29,6 +30,7 @@ local function reset()
     held,nextDecision,lastState,lastMatch=nil,0,nil,nil
     lastTick,lastTickAt=nil,0
     nearestSlot,nearestDistance,ballDistance=nil,nil,nil
+    decisionState=nil
 end
 local function stop()
     if not alive then return end
@@ -68,11 +70,53 @@ local function has(t,...)
     return true
 end
 local function stateFrom(pred)
-    -- Read the real prediction state without advancing or altering its simulation.
-    for _,v in pairs(values(pred.getWorld)) do
+    local roots=values(pred.getWorld)
+    local confirmed
+    for _,v in pairs(roots) do
         if type(v)=="table" and type(rawget(v,"discs"))=="table"
-            and type(rawget(v,"ballIndex"))=="number" and type(rawget(v,"tick"))=="number" then return v end
+            and type(rawget(v,"ballIndex"))=="number" and type(rawget(v,"tick"))=="number"
+            and not rawget(v,"predictNoGoal") then confirmed=v;break end
     end
+    if not confirmed then return nil end
+    -- computeWorld holds the game's already computed full prediction cache.
+    -- Read it without calling getWorld, replaying inputs, or touching smoothing.
+    local function cachedFrom(fn)
+        for _,v in pairs(values(fn)) do
+            if type(v)=="table" and rawget(v,"predictNoGoal")==true
+                and type(rawget(v,"discs"))=="table" and type(rawget(v,"tick"))=="number"
+                and v.ballIndex==confirmed.ballIndex and #v.discs==#confirmed.discs
+                and v.tick>=confirmed.tick and v.tick<=confirmed.tick+72 then return v end
+        end
+    end
+    local predicted=predictionReader and cachedFrom(predictionReader)
+    if not predicted then
+        for _,v in pairs(roots) do
+            if type(v)=="function" then
+                predicted=cachedFrom(v)
+                if predicted then predictionReader=v;break end
+            end
+        end
+    end
+    return confirmed,predicted
+end
+local function decisionView(confirmed,predicted,slot,sim)
+    if not predicted then return confirmed end
+    -- Prediction deliberately suppresses rival kick cues. Keep their true
+    -- server-confirmed readiness when estimating pressure and safe shot lanes.
+    local view=decisionState and sim.copyStateInto(decisionState,predicted) or sim.copyState(predicted)
+    decisionState=view
+    for i,disc in ipairs(view.discs) do
+        local auth=confirmed.discs[i]
+        if not auth or disc.kind~=auth.kind or (disc.member and auth.member
+            and disc.member.userId~=auth.member.userId) then return confirmed end
+        if i~=slot and disc.kind=="player" then
+            disc.kickCooldown=auth.kickCooldown
+            disc.predNoTap=auth.predNoTap
+            disc.predMargin=auth.predMargin
+            disc.predMinRel=auth.predMinRel
+        end
+    end
+    return view
 end
 local function distances(state,slot,team)
     local own=state.discs[slot]
@@ -155,7 +199,10 @@ local function main()
     local aiFolder=assert(RS:WaitForChild("Ai",15),"Beatball Ai folder unavailable")
     local football=require(assert(aiFolder:WaitForChild("FootballAi",10),"FootballAi unavailable"))
     local futsal=require(assert(aiFolder:WaitForChild("FutsalAi",10),"FutsalAi unavailable"))
+    local simFolder=assert(RS:WaitForChild("Sim",10),"Beatball Sim folder unavailable")
+    local sim=require(assert(simFolder:WaitForChild("Sim",10),"Beatball Sim unavailable"))
     assert(has(football,"decide") and has(futsal,"decide","isFutsal"),"Game AI API changed")
+    assert(has(sim,"copyState","copyStateInto"),"Game prediction copy API changed")
     if not alive then return end
     local function chooseInput()
         if not enabled then return nil end
@@ -167,23 +214,24 @@ local function main()
         end
         local now=os.clock()
         if now<nextDecision then return held end
-        local state=stateFrom(prediction)
+        local confirmed,projected=stateFrom(prediction)
         local slot=matchService.getLocalSlot()
         local stadium=matchService.getStadium()
         local physics=matchService.getPhysics()
-        if not state or not slot or not stadium or not physics then held=nil;return nil end
+        if not confirmed or not slot or not stadium or not physics then held=nil;return nil end
         if type(stadium.width)~="number" or type(stadium.height)~="number"
             or type(stadium.goalHeight)~="number" or type(stadium.playerRadius)~="number"
             or type(physics.kickRange)~="number" then held=nil;return nil end
+        local id=matchService.getMatchId()
+        if confirmed~=lastState or id~=lastMatch then
+            reset();lastState,lastMatch=confirmed,id;projected=nil
+        end
+        if confirmed.tick~=lastTick then lastTick,lastTickAt=confirmed.tick,now end
+        if now-lastTickAt>0.5 then held=nil;return {mx=0,my=0,kick=false} end
+        local state=decisionView(confirmed,projected,slot,sim)
         local own,ball=state.discs[slot],state.discs[state.ballIndex]
         if not own or not ball or own.kind~="player" or own.out or not own.member then held=nil;return nil end
         if matchService.getTeam(slot)~=own.member.team or own.member.userId~=player.UserId then held=nil;return nil end
-        local id=matchService.getMatchId()
-        if state~=lastState or id~=lastMatch then
-            reset();lastState,lastMatch=state,id
-        end
-        if state.tick~=lastTick then lastTick,lastTickAt=state.tick,now end
-        if now-lastTickAt>0.5 then held=nil;return {mx=0,my=0,kick=false} end
         local profile=profiles[difficulty]
         local action
         if futsal.isFutsal(stadium) then
