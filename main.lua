@@ -1,4 +1,4 @@
--- Codex game router for Dragon Fishing and Turbo Soccer.
+-- Codex game router for Dragon Fishing, Turbo Soccer, and Practical Basketball.
 -- Paste the same main.lua loadstring in any supported game.
 local BASE_URL = "https://raw.githubusercontent.com/MoneYmAFaka/debte/refs/heads/main/"
 local env = (type(getgenv) == "function" and getgenv()) or _G
@@ -23,6 +23,17 @@ local function identifyGame()
         return "Dragon Fishing", "dragon_fishing.lua", "-- Dragon Fishing helper for Delta / Android", "DragonFishingHelper"
     end
     local storage = game:GetService("ReplicatedStorage")
+    local aero = storage:FindFirstChild("Aero")
+    local remotes = aero and aero:FindFirstChild("AeroRemoteServices")
+    local input = remotes and remotes:FindFirstChild("InputService")
+    local sharedConfig = aero and aero:FindFirstChild("Shared")
+    local config = sharedConfig and sharedConfig:FindFirstChild("Config")
+    local gameConfig = config and config:FindFirstChild("Game")
+    if input and input:FindFirstChild("Shoot") and input:FindFirstChild("MoveDirection")
+        and gameConfig and gameConfig:FindFirstChild("Basketball") then
+        return "Practical Basketball", "practical_basketball_ai.lua",
+            "-- Practical Basketball AI prototype", "PracticalBasketballAI"
+    end
     local source = storage:FindFirstChild("Source")
     local features = source and source:FindFirstChild("Features")
     local trials = features and features:FindFirstChild("TimeTrials")
