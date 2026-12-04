@@ -207,6 +207,17 @@ local function main()
     local function chooseInput()
         if not enabled then return nil end
         if UIS:GetFocusedTextBox() then return {mx=0,my=0,kick=false} end
+        local function positive(fn)
+            return type(fn)=="function" and (tonumber(fn()) or 0)>0
+        end
+        if matchService.getLocalSlot() and (positive(matchService.getCelebrate)
+            or positive(matchService.kickoffFreeze) or positive(matchService.introFreeze)
+            or matchService.isInstantReplay() or matchService.isGoalClip()) then
+            -- Check before reusing a held decision so a goal immediately
+            -- releases both movement and kick, including during its replay.
+            held=nil;nextDecision=0
+            return {mx=0,my=0,kick=false}
+        end
         if not matchService.isSeatedLive() or matchService.isInstantReplay()
             or matchService.isGoalClip() or matchService.isEditor() or matchService.isLocalMatch()
             or matchService.isInputParked() or matchService.isPanelOverlay() then
@@ -219,6 +230,11 @@ local function main()
         local stadium=matchService.getStadium()
         local physics=matchService.getPhysics()
         if not confirmed or not slot or not stadium or not physics then held=nil;return nil end
+        if (tonumber(confirmed.celebrate) or 0)>0 or (confirmed.kickoff
+            and (tonumber(confirmed.kickoff.freeze) or 0)>0) then
+            held=nil;nextDecision=0
+            return {mx=0,my=0,kick=false}
+        end
         if type(stadium.width)~="number" or type(stadium.height)~="number"
             or type(stadium.goalHeight)~="number" or type(stadium.playerRadius)~="number"
             or type(physics.kickRange)~="number" then held=nil;return nil end
