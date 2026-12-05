@@ -1,12 +1,11 @@
 -- SideStrike AI for the inspected SideStrike Soccer client.
--- Drives through the game's normal input remote. Starts paused.
+-- Drives through the game's sampled car controls. Starts paused.
 local env = (type(getgenv) == "function" and getgenv()) or _G
 if type(env.SideStrikeAI) == "table" and type(env.SideStrikeAI.stop) == "function" then
     pcall(env.SideStrikeAI.stop)
 end
 
 local Players = game:GetService("Players")
-local RS = game:GetService("ReplicatedStorage")
 local player = assert(Players.LocalPlayer, "SideStrike AI must run on the client")
 local scripts = player:WaitForChild("PlayerScripts", 15)
 local stateModule = scripts and scripts:WaitForChild("ClientState", 15)
@@ -15,10 +14,6 @@ local state = require(stateModule)
 local controlsModule = scripts:WaitForChild("Controls", 15)
 local controls = controlsModule and require(controlsModule)
 assert(controls and type(controls.sample) == "function", "SideStrike controls were not found")
-local remotes = RS:WaitForChild("Remotes", 15)
-local input = remotes and remotes:WaitForChild("Input", 10)
-assert(input and input:IsA("RemoteEvent"), "SideStrike input remote was not found")
-
 local alive, enabled, minimized = true, false, false
 local difficulty = "Pro"
 local profiles = {
@@ -28,19 +23,20 @@ local profiles = {
     Supersonic = {look = 1.12, boostGap = 11, jumpGap = 10, defend = 0.78}
 }
 local lastBall, lastBallAt, ballVelocity = nil, nil, Vector2.zero
-local lastSendAt, lastMove, lastBoost, lastJump = 0, Vector2.zero, false, false
+local lastSampleAt = 0
 local lastStatus, lastStatusAt = "", 0
 local gui, panel, statusLabel, toggle, modeButton, collapse
 local session = {}
 local localMove, localBoost, localJump, localJumpPulse = Vector2.zero, false, false, false
 local originalSample = controls.sample
-local function localPractice()
+local function activeMatch()
     local match = state.session
-    return match and match.kind == "freeplay" and match.phase == "match"
+    return match and match.phase == "match" and state.mySlot ~= nil
 end
 local sampleWrapper = function(...)
     local original = table.pack(originalSample(...))
-    if alive and enabled and localPractice() then
+    if alive and enabled and activeMatch() then
+        lastSampleAt = os.clock()
         local jump = localJumpPulse
         localJumpPulse = false
         return localMove.X, localMove.Y, jump, localJump, localBoost, false, false, false
@@ -49,13 +45,7 @@ local sampleWrapper = function(...)
 end
 controls.sample = sampleWrapper
 
-local function send(kind, value)
-    local ok = pcall(input.FireServer, input, kind, value)
-    return ok
-end
 local function release()
-    send("s", {0, 0}); send("b", false); send("jh", false)
-    lastMove, lastBoost, lastJump = Vector2.zero, false, false
     localMove, localBoost, localJump, localJumpPulse = Vector2.zero, false, false, false
 end
 local function stop()
@@ -77,27 +67,10 @@ end
 local function vec(x, y) return Vector2.new(x, y) end
 local function clamp(x, lo, hi) return math.max(lo, math.min(hi, x)) end
 local function drive(direction, boost, jump)
-    local now = os.clock()
     local move = direction.Magnitude > 0.03 and direction.Unit or Vector2.zero
-    if localPractice() then
-        localMove, localBoost = move, boost
-        if jump and not localJump then localJumpPulse = true end
-        localJump = jump
-        return
-    end
-    local changed = (move - lastMove).Magnitude > 0.06 or boost ~= lastBoost or jump ~= lastJump
-    if not changed and now - lastSendAt < 0.26 then return end
-    if now - lastSendAt < 0.085 then return end
-    if changed or now - lastSendAt > 0.26 then
-        send("s", {math.round(move.X * 50) / 50, math.round(move.Y * 50) / 50})
-        lastMove = move
-    end
-    if boost ~= lastBoost then send("b", boost); lastBoost = boost end
-    if jump ~= lastJump then
-        if jump then send("j", nil) end
-        send("jh", jump); lastJump = jump
-    end
-    lastSendAt = now
+    localMove, localBoost = move, boost
+    if jump and not localJump then localJumpPulse = true end
+    localJump = jump
 end
 
 local function playerDistances(point, team)
@@ -197,6 +170,10 @@ local function tickAI()
         and (not danger or gap > 18) and facing:Dot(direction) > 0.65
     local jump = gap < profile.jumpGap and ball.y > view.y + 4 and (view.flags or 0) % 4 >= 2
     drive(direction, boost, jump)
+    if now - lastSampleAt > 1 then
+        status("Waiting for game input sampler")
+        return
+    end
     status(label .. "  •  Ball " .. math.floor(gap) .. " studs  •  Rival " .. (pressure == math.huge and "—" or math.floor(pressure)))
 end
 
@@ -265,6 +242,7 @@ statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
 text(panel, "Native controls  •  Match aware", 9, false, Color3.fromRGB(91, 119, 138), UDim2.fromOffset(17, 203), UDim2.fromOffset(270, 14))
 toggle.Activated:Connect(function()
     enabled = not enabled
+    if enabled then lastSampleAt = os.clock() end
     toggle.Text = enabled and "PAUSE AI DRIVER" or "START AI DRIVER"
     toggle.BackgroundColor3 = enabled and Color3.fromRGB(41, 137, 111) or Color3.fromRGB(37, 52, 66)
     if not enabled then release(); status("Paused • manual driving restored") end
