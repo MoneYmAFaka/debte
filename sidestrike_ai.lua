@@ -12,6 +12,9 @@ local scripts = player:WaitForChild("PlayerScripts", 15)
 local stateModule = scripts and scripts:WaitForChild("ClientState", 15)
 assert(stateModule and stateModule:IsA("ModuleScript"), "SideStrike ClientState was not found")
 local state = require(stateModule)
+local controlsModule = scripts:WaitForChild("Controls", 15)
+local controls = controlsModule and require(controlsModule)
+assert(controls and type(controls.sample) == "function", "SideStrike controls were not found")
 local remotes = RS:WaitForChild("Remotes", 15)
 local input = remotes and remotes:WaitForChild("Input", 10)
 assert(input and input:IsA("RemoteEvent"), "SideStrike input remote was not found")
@@ -29,6 +32,22 @@ local lastSendAt, lastMove, lastBoost, lastJump = 0, Vector2.zero, false, false
 local lastStatus, lastStatusAt = "", 0
 local gui, panel, statusLabel, toggle, modeButton, collapse
 local session = {}
+local localMove, localBoost, localJump, localJumpPulse = Vector2.zero, false, false, false
+local originalSample = controls.sample
+local function localPractice()
+    local match = state.session
+    return match and match.kind == "freeplay" and match.phase == "match"
+end
+local sampleWrapper = function(...)
+    local original = table.pack(originalSample(...))
+    if alive and enabled and localPractice() then
+        local jump = localJumpPulse
+        localJumpPulse = false
+        return localMove.X, localMove.Y, jump, localJump, localBoost, false, false, false
+    end
+    return table.unpack(original, 1, original.n)
+end
+controls.sample = sampleWrapper
 
 local function send(kind, value)
     local ok = pcall(input.FireServer, input, kind, value)
@@ -37,11 +56,13 @@ end
 local function release()
     send("s", {0, 0}); send("b", false); send("jh", false)
     lastMove, lastBoost, lastJump = Vector2.zero, false, false
+    localMove, localBoost, localJump, localJumpPulse = Vector2.zero, false, false, false
 end
 local function stop()
     if not alive then return end
     alive, enabled = false, false
     release()
+    if controls.sample == sampleWrapper then controls.sample = originalSample end
     if gui then gui:Destroy() end
     if env.SideStrikeAI == session then env.SideStrikeAI = nil end
 end
@@ -58,6 +79,12 @@ local function clamp(x, lo, hi) return math.max(lo, math.min(hi, x)) end
 local function drive(direction, boost, jump)
     local now = os.clock()
     local move = direction.Magnitude > 0.03 and direction.Unit or Vector2.zero
+    if localPractice() then
+        localMove, localBoost = move, boost
+        if jump and not localJump then localJumpPulse = true end
+        localJump = jump
+        return
+    end
     local changed = (move - lastMove).Magnitude > 0.06 or boost ~= lastBoost or jump ~= lastJump
     if not changed and now - lastSendAt < 0.26 then return end
     if now - lastSendAt < 0.085 then return end
@@ -96,19 +123,20 @@ local function tickAI()
     local match = state.session
     local view, ball = state.view, state.ballView
     local matchState = state.state
-    if not match or match.phase ~= "match" or match.replay or state.paused
-        or state.replaying or not matchState or matchState.phase ~= "Play" then
-        drive(Vector2.zero, false, false); status("Waiting for the next live play"); return
-    end
-    local mode = matchState.mode or state.mode
-    if mode ~= "soccar" and mode ~= "heatseeker" then
-        drive(Vector2.zero, false, false); status("This arena mode needs a different strategy"); return
-    end
-    if state.localSim then
-        drive(Vector2.zero, false, false); status("Local training controls are unavailable"); return
+    local phase = matchState and matchState.phase
+    if state.paused or state.replaying or (match and match.replay)
+        or phase == "Goal" or phase == "Countdown" or phase == "End" then
+        drive(Vector2.zero, false, false); status("Waiting for kickoff or replay to end"); return
     end
     if not state.mySlot or not view or not ball then
-        drive(Vector2.zero, false, false); status("Waiting for your car and ball data"); return
+        drive(Vector2.zero, false, false)
+        status("Waiting for car/ball data (slot " .. tostring(state.mySlot or "none")
+            .. ", phase " .. tostring(phase or (match and match.phase) or "unknown") .. ")")
+        return
+    end
+    local mode = (matchState and matchState.mode) or state.mode
+    if mode ~= "soccar" and mode ~= "heatseeker" then
+        drive(Vector2.zero, false, false); status("This arena mode needs a different strategy"); return
     end
     local arena = state.arenaStuds and state.arenaStuds()
     if not arena or not arena.W or not arena.GB or not arena.GT then
