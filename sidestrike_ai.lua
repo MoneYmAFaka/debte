@@ -139,7 +139,13 @@ local function tickAI()
         drive(Vector2.zero, false, false); status("This arena mode needs a different strategy"); return
     end
     local arena = state.arenaStuds and state.arenaStuds()
-    if not arena or not arena.W or not arena.GB or not arena.GT then
+    local goalLine = arena and (arena.goalLine or arena.W)
+    local height = arena and ((arena.extent and arena.extent.top) or arena.H)
+    local goalBottom = arena and (arena.goalBottom or arena.GB)
+    local goalTop = arena and (arena.goalTop or arena.GT)
+    if type(goalLine) ~= "number" or goalLine <= 0
+        or type(height) ~= "number" or height <= 4
+        or type(goalBottom) ~= "number" or type(goalTop) ~= "number" then
         drive(Vector2.zero, false, false); status("Waiting for arena dimensions"); return
     end
 
@@ -155,17 +161,17 @@ local function tickAI()
     lastBall, lastBallAt = ballPoint, now
     local team = state.myTeam and state.myTeam() or 1
     local attack = team == 2 and -1 or 1
-    local goalY = (arena.GB + arena.GT) / 2
-    local enemyGoal, homeGoal = vec(attack * arena.W, goalY), vec(-attack * arena.W, goalY)
+    local goalY = (goalBottom + goalTop) / 2
+    local enemyGoal, homeGoal = vec(attack * goalLine, goalY), vec(-attack * goalLine, goalY)
     local gap = (ballPoint - here).Magnitude
     local profile = profiles[difficulty]
     local interceptTime = clamp(gap / 75, 0.12, profile.look)
     local predicted = ballPoint + ballVelocity * interceptTime
-    predicted = vec(clamp(predicted.X, -arena.W - 8, arena.W + 8), clamp(predicted.Y, 2, arena.H - 2))
+    predicted = vec(clamp(predicted.X, -goalLine - 8, goalLine + 8), clamp(predicted.Y, 2, height - 2))
     local goalDirection = (enemyGoal - predicted).Magnitude > 0.1 and (enemyGoal - predicted).Unit or vec(attack, 0)
     local strikePoint = predicted - goalDirection * clamp(gap * 0.17, 3.2, 8)
     local pressure, teammateGap = playerDistances(ballPoint, team)
-    local danger = (ballPoint - homeGoal).Magnitude < arena.W * profile.defend
+    local danger = (ballPoint - homeGoal).Magnitude < goalLine * profile.defend
     local teammateFirst = teammateGap + 4 < gap
 
     local target, label
@@ -174,8 +180,8 @@ local function tickAI()
         target = homeGoal + goalToBall * 0.67
         label = "Covering our goal"
     elseif teammateFirst and not danger then
-        target = vec(clamp(predicted.X + attack * 17, -arena.W + 5, arena.W - 5),
-            clamp(predicted.Y + (here.Y < predicted.Y and -10 or 10), 4, arena.H - 4))
+        target = vec(clamp(predicted.X + attack * 17, -goalLine + 5, goalLine - 5),
+            clamp(predicted.Y + (here.Y < predicted.Y and -10 or 10), 4, height - 4))
         label = "Supporting teammate"
     elseif gap < 11 and pressure > 12 then
         target = predicted + goalDirection * 6
