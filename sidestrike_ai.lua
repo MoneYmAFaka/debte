@@ -21,7 +21,8 @@ local difficulty = "Pro"
 local profiles = {
     Smart = {look = 0.42, boostGap = 23, jumpGap = 7, defend = 0.56},
     Pro = {look = 0.72, boostGap = 17, jumpGap = 8, defend = 0.66},
-    Elite = {look = 0.95, boostGap = 13, jumpGap = 9, defend = 0.73}
+    Elite = {look = 0.95, boostGap = 13, jumpGap = 9, defend = 0.73},
+    Supersonic = {look = 1.12, boostGap = 11, jumpGap = 10, defend = 0.78}
 }
 local lastBall, lastBallAt, ballVelocity = nil, nil, Vector2.zero
 local lastSendAt, lastMove, lastBoost, lastJump = 0, Vector2.zero, false, false
@@ -72,26 +73,36 @@ local function drive(direction, boost, jump)
     lastSendAt = now
 end
 
-local function opponentDistance(point, team)
-    local closest = math.huge
-    if type(state.carRootOf) ~= "function" then return closest end
+local function playerDistances(point, team)
+    local closest, teammate = math.huge, math.huge
+    if type(state.carRootOf) ~= "function" then return closest, teammate end
     for slot, entry in pairs(state.roster or {}) do
-        if entry and entry.team ~= team then
+        if entry and slot ~= state.mySlot then
             local root = state.carRootOf(slot)
             if root and root:IsA("BasePart") and root.Position.Y > -100 then
                 local gap = (vec(root.Position.X, root.Position.Y) - point).Magnitude
-                if gap < closest then closest = gap end
+                if entry.team == team then
+                    if gap < teammate then teammate = gap end
+                elseif gap < closest then
+                    closest = gap
+                end
             end
         end
     end
-    return closest
+    return closest, teammate
 end
 
 local function tickAI()
     local match = state.session
     local view, ball = state.view, state.ballView
-    if not match or match.phase ~= "match" or match.replay or state.paused then
+    local matchState = state.state
+    if not match or match.phase ~= "match" or match.replay or state.paused
+        or state.replaying or not matchState or matchState.phase ~= "Play" then
         drive(Vector2.zero, false, false); status("Waiting for the next live play"); return
+    end
+    local mode = matchState.mode or state.mode
+    if mode ~= "soccar" and mode ~= "heatseeker" then
+        drive(Vector2.zero, false, false); status("This arena mode needs a different strategy"); return
     end
     if state.localSim then
         drive(Vector2.zero, false, false); status("Local training controls are unavailable"); return
@@ -125,14 +136,19 @@ local function tickAI()
     predicted = vec(clamp(predicted.X, -arena.W - 8, arena.W + 8), clamp(predicted.Y, 2, arena.H - 2))
     local goalDirection = (enemyGoal - predicted).Magnitude > 0.1 and (enemyGoal - predicted).Unit or vec(attack, 0)
     local strikePoint = predicted - goalDirection * clamp(gap * 0.17, 3.2, 8)
-    local pressure = opponentDistance(ballPoint, team)
+    local pressure, teammateGap = playerDistances(ballPoint, team)
     local danger = (ballPoint - homeGoal).Magnitude < arena.W * profile.defend
+    local teammateFirst = teammateGap + 4 < gap
 
     local target, label
     if danger and gap > 10 then
         local goalToBall = ballPoint - homeGoal
         target = homeGoal + goalToBall * 0.67
         label = "Covering our goal"
+    elseif teammateFirst and not danger then
+        target = vec(clamp(predicted.X + attack * 17, -arena.W + 5, arena.W - 5),
+            clamp(predicted.Y + (here.Y < predicted.Y and -10 or 10), 4, arena.H - 4))
+        label = "Supporting teammate"
     elseif gap < 11 and pressure > 12 then
         target = predicted + goalDirection * 6
         label = "Taking the shot"
@@ -142,8 +158,9 @@ local function tickAI()
     end
     local delta = target - here
     local direction = delta.Magnitude > 1.8 and delta.Unit or vec(attack, 0)
+    local facing = vec(math.cos(view.a or 0) * (view.dir or 1), math.sin(view.a or 0))
     local boost = (view.boost or 0) > 8 and gap > profile.boostGap
-        and (not danger or gap > 18) and direction:Dot((predicted - here).Magnitude > 0.1 and (predicted - here).Unit or direction) > 0.35
+        and (not danger or gap > 18) and facing:Dot(direction) > 0.65
     local jump = gap < profile.jumpGap and ball.y > view.y + 4 and (view.flags or 0) % 4 >= 2
     drive(direction, boost, jump)
     status(label .. "  •  Ball " .. math.floor(gap) .. " studs  •  Rival " .. (pressure == math.huge and "—" or math.floor(pressure)))
@@ -218,7 +235,7 @@ toggle.Activated:Connect(function()
     toggle.BackgroundColor3 = enabled and Color3.fromRGB(41, 137, 111) or Color3.fromRGB(37, 52, 66)
     if not enabled then release(); status("Paused • manual driving restored") end
 end)
-local order = {"Smart", "Pro", "Elite"}
+local order = {"Smart", "Pro", "Elite", "Supersonic"}
 modeButton.Activated:Connect(function()
     local index = table.find(order, difficulty) or 1
     difficulty = order[index % #order + 1]
