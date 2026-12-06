@@ -80,7 +80,8 @@ local flags = {fish = false, hotspot = false, kraken = false, drops = false, rod
 	hatch = false, placeEggs = false, eggFreckle = false, eggScaled = false,
 	eggCrystal = false, eggGolden = false, eggRadiant = false,
 	boosts = false, boostLuck = false, boostUltraLuck = false, boostSpeed = false,
-	boostCoins = false, saddles = false}
+	boostCoins = false, saddles = false, race = false, specialCasts = false,
+	warden = false, wardenGive = false, altar = false, charms = false, rings = false}
 local settingsFile = "DragonFishingSettings.json"
 local savedSettings = env.DragonFishingSettings
 if type(readfile) == "function" then
@@ -99,12 +100,15 @@ end
 local trialTravelSpeed = math.clamp(tonumber(savedSettings.trialTravelSpeed) or 25, 10, 60)
 local saddleMaxPrice = math.clamp(tonumber(savedSettings.saddleMaxPrice) or 500, 0, 4000)
 local saddleReserve = math.clamp(tonumber(savedSettings.saddleReserve) or 0, 0, 10000)
+local raceTravelSpeed = math.clamp(tonumber(savedSettings.raceTravelSpeed) or 45, 15, 60)
+local altarRelic = tostring(savedSettings.altarRelic or "broken")
 local settingsWarningShown = false
 local function saveSettings()
 	local copiedFlags = {}
 	for key, enabled in pairs(flags) do copiedFlags[key] = enabled == true end
 	local settings = {flags = copiedFlags, trialTravelSpeed = trialTravelSpeed,
-		saddleMaxPrice = saddleMaxPrice, saddleReserve = saddleReserve}
+		saddleMaxPrice = saddleMaxPrice, saddleReserve = saddleReserve,
+		raceTravelSpeed = raceTravelSpeed, altarRelic = altarRelic}
 	env.DragonFishingSettings = settings
 	if type(writefile) == "function" then
 		local encoded = HttpService:JSONEncode(settings)
@@ -145,6 +149,8 @@ local tutorialUtils, indexUtils, questsGame, bountyBoards, bountyUtils
 local liveServices = {}
 local questService, bountyService, fishingService, rodsService, trialService
 local ridingService, skyService, luckService, luckTargetSlice, dropService, fishingSlice, krakenService
+local raceService, raceSlice, raceUtils, wardenService, wardenUtils, wardenGame, tradeUpUtils
+local altarService, charmService, charmUtils, charmsGame, relicsGame, inventoryUtils, boostRingService
 local liveServiceCount, catalogCount = 0, 0
 local discoveryBusy, discoveryAt, discoveryError = false, -math.huge, nil
 local discoverySummary
@@ -190,6 +196,10 @@ local serviceMethods = {
     RidingService = {"isInClouds"},
     SkyEventService = {}, LuckTargetService = {"isShowing", "press"}, DropService = {},
     KrakenFightService = {"travel"},
+    RaceService = {"join", "startFlight", "stepRun"},
+    WardenRodService = {"getSpares", "give", "claim", "forge"},
+    RelicAltarService = {"getNearestAltar", "roll"},
+    CharmService = {"wear", "storeOffer"},
     DataService = {}
 }
 local function acceptService(candidate)
@@ -235,6 +245,18 @@ local function discoverLive(force)
                     and callable(rawget(candidate, "strike")) and callable(rawget(candidate, "bonus")) then
                     luckTargetSlice = candidate
                 end
+                if not raceSlice and callable(rawget(candidate, "race")) and callable(rawget(candidate, "phase"))
+                    and callable(rawget(candidate, "startsAt")) then raceSlice = candidate end
+                if not raceUtils and hasMethods(candidate, "toWorld", "generateCourse", "findRacer") then raceUtils = candidate end
+                if not wardenGame and hasMethods(candidate, "getIslands", "findByAngler", "isFinished") then wardenGame = candidate end
+                if not wardenUtils and hasMethods(candidate, "getGift", "getState", "getForgeError") then wardenUtils = candidate end
+                if not tradeUpUtils and hasMethods(candidate, "countBestTaken", "getSpares", "getSpareOdds") then tradeUpUtils = candidate end
+                if not charmUtils and hasMethods(candidate, "findEmptySlot", "getWornIn", "hasStorageRoom") then charmUtils = candidate end
+                if not charmsGame and hasMethods(candidate, "getSlotCount", "getCharmShare", "getWorn") then charmsGame = candidate end
+                if not relicsGame and hasMethods(candidate, "getAll", "getGradient") and rawget(candidate, "BUYABLE") == "warden" then relicsGame = candidate end
+                if not inventoryUtils and hasMethods(candidate, "getOdds", "getUnequippedCount", "getDragon") then inventoryUtils = candidate end
+                if not boostRingService and hasMethods(candidate, "getRider", "trySpawn", "passRing")
+                    and rawget(candidate, "folder") ~= nil then boostRingService = candidate end
                 acceptService(candidate)
             end
             visited = visited + 1
@@ -247,6 +269,8 @@ local function discoverLive(force)
         ridingService = liveServices.RidingService
         skyService, luckService, dropService = liveServices.SkyEventService, liveServices.LuckTargetService, liveServices.DropService
         krakenService = liveServices.KrakenFightService
+        raceService, wardenService = liveServices.RaceService, liveServices.WardenRodService
+        altarService, charmService = liveServices.RelicAltarService, liveServices.CharmService
         liveServiceCount = 0
         for _ in pairs(liveServices) do liveServiceCount = liveServiceCount + 1 end
         catalogCount = (rodsGame and 1 or 0) + (upgradesUtils and 1 or 0)
@@ -500,7 +524,6 @@ local function autoLuckTarget()
 	local ok, err = pcall(luckService.press, luckService, target.key)
 	if not ok then status("Luck target error: " .. tostring(err)) end
 end
-
 local observedDrops = {}
 local completedDrops = {}
 local dropFolder = remotes and remotes:FindFirstChild("DropService")
@@ -817,10 +840,27 @@ local function autoQuest()
 				status("Quest " .. id .. ": " .. kind)
 			elseif kind == "inspect" then
 				local spotId = step.spots and step.spots[1]
+				if not step.turns and not step.gears then
+					for _, candidate in ipairs(step.spots or {}) do
+						if not (state.found and state.found[candidate]) then spotId = candidate; break end
+					end
+				end
+				if type(step.turns) == "table" then
+					local turns = type(state.turns) == "table" and state.turns or step.turns
+					for _, candidate in ipairs(step.spots or {}) do
+						if (tonumber(turns[candidate]) or 0) > 0 then spotId = candidate; break end
+					end
+				end
 				local pos = spotId and servicePosition(questService, "getSpotPosition", spotId)
 				if pos and not travelForAction(pos) then return end
-				if spotId and not step.view then fetch("QuestService", "useSpot", spotId) end
+				if spotId and (not step.view or step.turns) then fetch("QuestService", "useSpot", spotId) end
 				status("Quest " .. id .. ": inspect " .. tostring(spotId))
+			elseif kind == "carry" then
+				local spotId = step.spots and step.spots[1]
+				local pos = spotId and servicePosition(questService, "getSpotPosition", spotId)
+				if pos and not travelForAction(pos) then return end
+				if spotId then fetch("QuestService", "useSpot", spotId) end
+				status("Quest " .. id .. ": carried item to " .. tostring(spotId))
 			elseif kind == "buy" and step.rod then
 				buyRod(step.rod)
 		elseif kind == "fishUp" then
@@ -1014,6 +1054,222 @@ runTrial = function()
 	end)
 end
 
+local raceBusy = false
+local racePriorityActive = false
+local function moveRaceTo(destination, flight)
+	local part = root()
+	if not part or typeof(destination) ~= "Vector3" then return false end
+	local deadline = os.clock() + math.max(4, (destination - part.Position).Magnitude / raceTravelSpeed * 2.5 + 2)
+	local previous = os.clock()
+	while alive and flags.race and not krakenPriorityActive and raceService and raceService.flight == flight
+		and raceSlice and raceSlice.phase() == "running" and os.clock() < deadline do
+		part = root()
+		if not part then return false end
+		local remaining = destination - part.Position
+		if remaining.Magnitude < 0.5 then return true end
+		local now = os.clock()
+		local stepTime = math.clamp(now - previous, 0.01, 0.1)
+		previous = now
+		local nextPosition = part.Position + remaining.Unit * math.min(remaining.Magnitude, raceTravelSpeed * stepTime)
+		flight.hoverPosition = nextPosition
+		part.CFrame = CFrame.lookAt(nextPosition, nextPosition + remaining.Unit)
+		part.AssemblyLinearVelocity = Vector3.zero
+		task.wait(0.05)
+	end
+	return false
+end
+local function autoRace()
+	if not raceService or not raceSlice or not raceUtils or raceBusy or krakenPriorityActive then return end
+	local race = raceSlice.race()
+	if type(race) ~= "table" then return end
+	local racer = raceUtils.findRacer(race, player.UserId)
+	if not racer then
+		if race.phase == "open" and (tonumber(zonesSlice and zonesSlice.level and zonesSlice.level()) or 0) >= 2 then
+			raceService:join()
+			status("Joining Sky Race")
+		end
+		return
+	end
+	racePriorityActive = true
+	if not raceService.flight then
+		local anchor = raceUtils.getAnchor and raceUtils.getAnchor()
+		if typeof(anchor) == "CFrame" then
+			local part = root()
+			if part and (part.Position - anchor.Position).Magnitude > 40 then
+				travelForAction(anchor.Position)
+				status("At Sky Race starting area")
+			end
+		end
+		return
+	end
+	if raceSlice.phase() ~= "running" or not raceService.course then return end
+	raceBusy = true
+	task.spawn(function()
+		local ok, err = pcall(function()
+			local flight = raceService.flight
+			local course = raceService.course.course
+			if not flight or not course or type(course.checkpoints) ~= "table" then return end
+			flight.mode = "hover"
+			status("Sky Race: flying through " .. tostring(#course.checkpoints) .. " checkpoints")
+			for index, distance in ipairs(course.checkpoints) do
+				if not alive or krakenPriorityActive or not flags.race or raceService.flight ~= flight then return end
+				if raceService.nextCheckpoint <= index then
+					local target = raceUtils.toWorld(0, 80, distance + 3)
+					if not moveRaceTo(target, flight) then
+						status("Sky Race movement stopped at checkpoint " .. tostring(index))
+						return
+					end
+					local untilTime = os.clock() + 1
+					while alive and raceService.flight == flight and raceService.nextCheckpoint <= index and os.clock() < untilTime do task.wait(0.05) end
+					if raceService.nextCheckpoint <= index then
+						status("Sky Race checkpoint " .. tostring(index) .. " did not register")
+						return
+					end
+				end
+			end
+			status("Sky Race course crossed; waiting for result")
+		end)
+		if raceService and raceService.flight then raceService.flight.mode = "flying" end
+		if not ok then status("Sky Race error: " .. tostring(err)) end
+		raceBusy = false
+	end)
+end
+local function autoSpecialCasts()
+	if not flags.fish then return end
+	local casts = value("mutationCasts")
+	if type(casts) == "table" then
+		for _, kind in ipairs({"shiny", "huge", "big"}) do
+			if (tonumber(casts[kind]) or 0) > 0 then
+				local ok, reason = fetch("FishingService", "useMutationCast", kind)
+				if ok then status("Used earned " .. kind .. " cast") elseif reason then status("Special cast: " .. tostring(reason)) end
+				return
+			end
+		end
+	end
+	if (tonumber(value("jackpotCasts")) or 0) > 0 then
+		local ok, reason = fetch("FishingService", "useJackpotCast")
+		if ok then status("Used earned jackpot cast") elseif reason then status("Jackpot cast: " .. tostring(reason)) end
+	end
+end
+local function nearestTagged(tag)
+	local part = root()
+	if not part then return nil end
+	local nearest, distance
+	for _, model in ipairs(CollectionService:GetTagged(tag)) do
+		local position = model:IsA("Model") and model:GetPivot().Position or model:IsA("BasePart") and model.Position
+		if position then
+			local d = (position - part.Position).Magnitude
+			if not distance or d < distance then nearest, distance = position, d end
+		end
+	end
+	return nearest, distance
+end
+local function autoWarden()
+	if not wardenGame or not wardenUtils or not wardenService then return end
+	local state, rods, index = value("wardenRods"), value("rods"), value("index")
+	if type(state) ~= "table" or type(rods) ~= "table" or type(index) ~= "table" then return end
+	for _, island in ipairs(wardenGame.getIslands()) do
+		local zoneId = island.zoneId
+		if (tonumber(zonesSlice and zonesSlice.level and zonesSlice.level()) or 0) >= (zoneLevels[zoneId] or math.huge) then
+			local progress = wardenUtils.getState(state, rods, index, zoneId)
+			if not progress.owned then
+				if progress.left == 0 and progress.hasTrophy then
+					local pos = servicePosition(questService, "getIslanderPosition", island.angler)
+					if pos then travelForAction(pos) end
+					local ok = fetch("WardenRodService", "claim", zoneId)
+					if ok then status("Claimed " .. tostring(island.rodId)) end
+					return
+				elseif flags.wardenGive and progress.left > 0 and tradeUpUtils then
+					local spares = wardenService:getSpares(zoneId)
+					local first = type(spares) == "table" and spares[1]
+					local inventory = value("inventory")
+					if first and type(inventory) == "table" then
+						local gift = wardenUtils.getGift(spares, first.odds, progress.left)
+						local keys = {}
+						for key, count in pairs(gift) do for _ = 1, count do table.insert(keys, key) end end
+						local bestTaken = tradeUpUtils.countBestTaken(inventory, keys)
+						if bestTaken == 0 then
+							local pos = servicePosition(questService, "getIslanderPosition", island.angler)
+							if pos then travelForAction(pos) end
+							local ok = fetch("WardenRodService", "give", zoneId, first.odds)
+							if ok then status("Gave spare dragons toward " .. tostring(island.rodId)) end
+						end
+					end
+					return
+				end
+			end
+		end
+	end
+	if wardenUtils.getForgeError(rods, state.forged or {}) == nil then
+		local pos = nearestTagged("WardenForge")
+		if pos then travelForAction(pos) end
+		local ok = fetch("WardenRodService", "forge")
+		if ok then status("Forged Elder Warden Rod") end
+	end
+end
+local function autoAltar()
+	if not altarService or not charmService then return end
+	local charms = value("charms")
+	if type(charms) ~= "table" then return end
+	if charms.offer then
+		if charmUtils and charmUtils.hasStorageRoom(charms) then
+			local ok = fetch("CharmService", "storeOffer")
+			if ok then status("Stored new charm") end
+		end
+		return
+	end
+	local relics, inventory, equipped, locked = value("relics"), value("inventory"), value("equipped"), value("lockedDragons")
+	if type(relics) ~= "table" or (tonumber(relics[altarRelic]) or 0) < 1
+		or type(inventory) ~= "table" or type(equipped) ~= "table" or type(locked) ~= "table"
+		or not inventoryUtils or not tradeUpUtils or not charmUtils or not charmUtils.hasStorageRoom(charms) then return end
+	local candidate, odds
+	for key in pairs(inventory) do
+		if not locked[key] and inventoryUtils.getUnequippedCount(inventory, equipped, key) > 0 then
+			local count = tradeUpUtils.countBestTaken(inventory, {key})
+			if count == 0 then
+				local valueOdds = inventoryUtils.getOdds(key)
+				if not odds or valueOdds < odds then candidate, odds = key, valueOdds end
+			end
+		end
+	end
+	if not candidate then return end
+	local pos = nearestTagged("RelicAltar")
+	if pos then travelForAction(pos) end
+	local ok, reason = fetch("RelicAltarService", "roll", altarRelic, {candidate})
+	if ok then status("Rolled " .. altarRelic .. " relic with one spare dragon")
+	elseif reason then status("Relic altar: " .. tostring(reason)) end
+end
+local function autoCharms()
+	if not charmUtils or not charmsGame then return end
+	local state = value("charms")
+	if type(state) ~= "table" or type(state.storage) ~= "table" then return end
+	local slot = charmUtils.findEmptySlot(state)
+	if not slot then return end
+	local best, score
+	for index, charm in ipairs(state.storage) do
+		local ok, total = pcall(function()
+			return charmsGame.getCharmShare(charm, "luck") + charmsGame.getCharmShare(charm, "hotspotLuck")
+				+ charmsGame.getCharmShare(charm, "chainLuck") + charmsGame.getCharmShare(charm, "catchSpeed")
+		end)
+		if ok and (not score or total > score) then best, score = index, total end
+	end
+	if best and score > 0 then
+		local ok = fetch("CharmService", "wear", best, slot)
+		if ok then status("Equipped stored charm in slot " .. tostring(slot)) end
+	end
+end
+local function autoRings()
+	if not boostRingService or not boostRingService.ring or not boostRingService.getRider then return end
+	local rider = boostRingService:getRider()
+	local ring = boostRingService.ring
+	if not rider or not ring or not ring.cframe then return end
+	local target = ring.cframe.Position + ring.cframe.LookVector * 3
+	local delta = target - rider.Position
+	if delta.Magnitude < 1 then return end
+	local nextPosition = rider.Position + delta.Unit * math.min(delta.Magnitude, 6)
+	rider.CFrame = CFrame.lookAt(nextPosition, nextPosition + delta.Unit)
+end
+
 diagnostic("Downloading Arrayfield UI")
 local uiOk, uiDone
 task.spawn(function()
@@ -1056,6 +1312,8 @@ local ProgressTab = Window:CreateTab("Progress")
 local HatcheryTab = Window:CreateTab("Hatchery")
 local BoostsTab = Window:CreateTab("Boosts")
 local TrialsTab = Window:CreateTab("Time Trials")
+local RacesTab = Window:CreateTab("Sky Races")
+local CharmsTab = Window:CreateTab("Charms")
 local CodesTab = Window:CreateTab("Codes")
 local SettingsTab = Window:CreateTab("Settings")
 local function addToggle(tab, key, label, info)
@@ -1083,6 +1341,7 @@ addToggle(FishingTab, "fish", "Auto fish", "Casts free equipped lines and presse
 addToggle(FishingTab, "kraken", "Auto Kraken", "Uses the game's travel action, then moves into range if needed. Equipped dragons attack after joining.")
 addToggle(FishingTab, "hotspot", "Auto TP to best luck spot", "Prioritizes active Storm Eye (1.5x), then ordinary hotspots (1.25x).")
 addToggle(FishingTab, "drops", "Auto collect drops", "Moves within pickup range of your landed drops and collects them.")
+addToggle(FishingTab, "specialCasts", "Auto use earned special casts", "Uses available Big, Huge, Shiny and jackpot casts while Auto fish is on. It never creates casts.")
 ProgressTab:CreateSection("Purchases and claims", false)
 addToggle(ProgressTab, "rods", "Auto buy rods", "Buys affordable coin rods.")
 addToggle(ProgressTab, "upgrades", "Auto buy upgrades", "Buys affordable unlocked upgrades.")
@@ -1106,6 +1365,9 @@ ProgressTab:CreateSlider({
 ProgressTab:CreateSection("Tasks", false)
 addToggle(ProgressTab, "quest", "Auto quest", "Handles supported steps and travels to known NPCs or spots.")
 addToggle(ProgressTab, "bounty", "Auto bounty and exchange", "Accepts offers, fishes for targets, and hands in completed bounties.")
+ProgressTab:CreateSection("Warden Rods", false)
+addToggle(ProgressTab, "warden", "Auto claim and forge Warden Rods", "Claims eligible rods after their requirements are met, then forges the Elder Rod when ready.")
+addToggle(ProgressTab, "wardenGive", "Give spare dragons to Wardens", "Uses only unequipped, unlocked dragons and skips any gift that would consume one of your ten best dragons. Requires Auto claim and forge.")
 HatcheryTab:CreateSection("Nests", false)
 addToggle(HatcheryTab, "hatch", "Auto hatch ready eggs", "Travels to a nest when its timer is ready and hatches the egg.")
 addToggle(HatcheryTab, "placeEggs", "Auto place allowed eggs", "Fills open unlocked nests with the lowest-tier allowed egg you own.")
@@ -1129,6 +1391,8 @@ BoostsTab:CreateParagraph({
 	Title = "Potion rule",
 	Content = "Select potion types, then enable Auto use selected potions. It uses one owned potion after that effect expires."
 })
+BoostsTab:CreateSection("Riding", false)
+addToggle(BoostsTab, "rings", "Auto pass visible boost rings", "Steers through a spawned ring while riding in clouds. Rings appear after sustained riding speed.")
 TrialsTab:CreateSection("Flight course", false)
 addToggle(TrialsTab, "trial", "Auto time trial", "Teleports to the nearest unlocked course, starts it, then crosses its hoops at the selected speed.")
 TrialsTab:CreateSlider({
@@ -1141,6 +1405,28 @@ TrialsTab:CreateSlider({
 	Flag = "DragonFishing_TrialTravelSpeed",
 	Callback = function(value) trialTravelSpeed = math.clamp(tonumber(value) or 25, 10, 60); saveSettings() end
 })
+RacesTab:CreateSection("Sky Race", false)
+addToggle(RacesTab, "race", "Auto join and fly Sky Races", "Joins an open race when Ember Isle is unlocked, travels to its start and flies through checkpoints. Pauses other travel while racing.")
+RacesTab:CreateSlider({
+	Name = "Race travel speed", Info = "Movement speed through the race course in studs per second.",
+	Range = {15, 60}, Increment = 5, Suffix = " studs/s",
+	CurrentValue = raceTravelSpeed, Flag = "DragonFishing_RaceTravelSpeed",
+	Callback = function(input) raceTravelSpeed = math.clamp(tonumber(input) or 45, 15, 60); saveSettings() end
+})
+CharmsTab:CreateSection("Relic Altar", false)
+addToggle(CharmsTab, "altar", "Auto roll selected relic", "Consumes one selected relic and one lowest-odds spare dragon per roll. Skips locked, equipped and top-ten dragons; stores offers when room exists.")
+CharmsTab:CreateInput({
+	Name = "Relic ID", Info = "Enter broken, warden, carved, gilded or elder; saved between sessions.",
+	PlaceholderText = altarRelic, OnEnter = true, RemoveTextAfterFocusLost = false,
+	Callback = function(input)
+		local id = string.lower(string.gsub(tostring(input or ""), "%s+", ""))
+		if table.find({"broken", "warden", "carved", "gilded", "elder"}, id) then
+			altarRelic = id; saveSettings(); status("Relic choice: " .. id)
+		else status("Unknown relic ID: " .. id) end
+	end
+})
+CharmsTab:CreateSection("Equipment", false)
+addToggle(CharmsTab, "charms", "Equip stored charms in empty slots", "Fills open empty slots with stored charms that help fishing; never removes a worn charm.")
 CodesTab:CreateSection("Redeem", false)
 CodesTab:CreateInput({
 	Name = "Codes to redeem",
@@ -1164,18 +1450,22 @@ statusDisplay = SettingsTab:CreateLabel("Ready. Enable the features you want.")
 addButton(SettingsTab, "Stop and close", stop)
 SettingsTab:CreateParagraph({
 	Title = "Notes",
-	Content = "Puzzle and carry quest steps need manual play. Time trials are experimental. Settings save to DragonFishingSettings.json when the executor supports files."
+	Content = "Gear puzzles need manual play. Time trials and Sky Races depend on live flight registration. Settings save to DragonFishingSettings.json when the executor supports files."
 })
 -- Session cleanup was registered before discovery and UI loading.
 local periods = {fish = 2.5, hotspot = 25, kraken = 4, drops = 2.5, rods = 8, upgrades = 8,
 	index = 15, quest = 7, bounty = 10, trial = 80, codes = 3,
-	hatch = 10, placeEggs = 15, boosts = 10, saddles = 15, luckTarget = 0.15}
+	hatch = 10, placeEggs = 15, boosts = 10, saddles = 15, luckTarget = 0.15,
+	race = 2, specialCasts = 8, warden = 12, altar = 12, charms = 8, rings = 0.15}
 local actions = {fish = fish, hotspot = goHotspot, drops = autoDrops, rods = autoRods,
 	upgrades = autoUpgrades, index = autoIndex, quest = autoQuest, bounty = autoBounty,
 	trial = runTrial, codes = redeemNextCode, hatch = autoHatch,
-	placeEggs = autoPlaceEggs, boosts = autoBoosts, saddles = autoSaddles}
+	placeEggs = autoPlaceEggs, boosts = autoBoosts, saddles = autoSaddles,
+	specialCasts = autoSpecialCasts, warden = autoWarden, altar = autoAltar,
+	charms = autoCharms, rings = autoRings}
 local travelActions = {fish = true, hotspot = true, drops = true, quest = true,
-	bounty = true, trial = true, hatch = true, placeEggs = true, saddles = true}
+	bounty = true, trial = true, hatch = true, placeEggs = true, saddles = true,
+	warden = true, altar = true, rings = true}
 task.spawn(function()
 	while alive do
         if not discoveryBusy and os.clock() - discoveryAt >= 10 then
@@ -1204,13 +1494,21 @@ task.spawn(function()
 			last.hotspot, last.fish = nil, nil
 			status("Kraken ended; resuming fishing")
 		end
-		if flags.fish and not krakenPriorityActive and not (trialBusy or trialService and trialService.flight)
+		if flags.race and not krakenPriorityActive and (last.race == nil or os.clock() - last.race >= periods.race) then
+			last.race = os.clock()
+			local ok, err = pcall(autoRace)
+			if not ok then status("race error: " .. tostring(err)) end
+		end
+		if not flags.race or not raceSlice or not raceSlice.race()
+			or not raceService or not raceService.course then racePriorityActive = false end
+		if flags.fish and not krakenPriorityActive and not racePriorityActive and not (trialBusy or trialService and trialService.flight)
 			and (last.luckTarget == nil or os.clock() - last.luckTarget >= periods.luckTarget) then
 			last.luckTarget = os.clock()
 			autoLuckTarget()
 		end
 		for key, action in pairs(actions) do
 			if flags[key] and (not krakenPriorityActive or not travelActions[key])
+				and (not racePriorityActive or not travelActions[key])
 				and (key == "trial" or not (trialBusy or trialService and trialService.flight))
 				and (last[key] == nil or os.clock() - last[key] >= periods[key]) then
 				last[key] = os.clock()
