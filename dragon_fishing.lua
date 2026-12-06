@@ -144,7 +144,7 @@ local data, rodsGame, upgradesUtils, upgradeTrees, zonesSlice
 local tutorialUtils, indexUtils, questsGame, bountyBoards, bountyUtils
 local liveServices = {}
 local questService, bountyService, fishingService, rodsService, trialService
-local ridingService, skyService, luckService, dropService, fishingSlice, krakenService
+local ridingService, skyService, luckService, luckTargetSlice, dropService, fishingSlice, krakenService
 local liveServiceCount, catalogCount = 0, 0
 local discoveryBusy, discoveryAt, discoveryError = false, -math.huge, nil
 local discoverySummary
@@ -188,7 +188,7 @@ local serviceMethods = {
     FishingService = {"cast"}, RodsService = {"buyRod"},
     TimeTrialService = {"start", "passRing"},
     RidingService = {"isInClouds"},
-    SkyEventService = {}, LuckTargetService = {"hitShowing"}, DropService = {},
+    SkyEventService = {}, LuckTargetService = {"isShowing", "press"}, DropService = {},
     KrakenFightService = {"travel"},
     DataService = {}
 }
@@ -231,6 +231,10 @@ local function discoverLive(force)
                 if not bountyBoards and hasMethods(candidate, "getIds", "getAll", "find") then bountyBoards = candidate end
                 if not bountyUtils and hasMethods(candidate, "isComplete", "getCatchRate", "getHitRates") then bountyUtils = candidate end
                 if not fishingSlice and hasMethods(candidate, "lines", "canFishHere", "latestCatch") then fishingSlice = candidate end
+                if not luckTargetSlice and callable(rawget(candidate, "targets"))
+                    and callable(rawget(candidate, "strike")) and callable(rawget(candidate, "bonus")) then
+                    luckTargetSlice = candidate
+                end
                 acceptService(candidate)
             end
             visited = visited + 1
@@ -483,8 +487,20 @@ local function fish(zoneId)
 	else
 		fetch("FishingService", "cast", direction)
 	end
-	if luckService and luckService.hitShowing then pcall(luckService.hitShowing, luckService) end
 end
+
+local function autoLuckTarget()
+	if not (luckService and luckTargetSlice and luckService.chain) then return end
+	local showingOk, showing = pcall(luckService.isShowing, luckService)
+	if not showingOk or not showing then return end
+	local targetsOk, targets = pcall(luckTargetSlice.targets)
+	if not targetsOk or type(targets) ~= "table" then return end
+	local target = targets[luckService.targetCount]
+	if type(target) ~= "table" or typeof(target.key) ~= "EnumItem" then return end
+	local ok, err = pcall(luckService.press, luckService, target.key)
+	if not ok then status("Luck target error: " .. tostring(err)) end
+end
+
 local observedDrops = {}
 local completedDrops = {}
 local dropFolder = remotes and remotes:FindFirstChild("DropService")
@@ -1063,7 +1079,7 @@ local function addButton(tab, label, callback, info)
 	})
 end
 FishingTab:CreateSection("Casting and bonuses", false)
-addToggle(FishingTab, "fish", "Auto fish", "Casts free equipped lines; the game handles catches and recasts.")
+addToggle(FishingTab, "fish", "Auto fish", "Casts free equipped lines and presses visible luck targets; the game handles catches and recasts.")
 addToggle(FishingTab, "kraken", "Auto Kraken", "Uses the game's travel action, then moves into range if needed. Equipped dragons attack after joining.")
 addToggle(FishingTab, "hotspot", "Auto TP to best luck spot", "Prioritizes active Storm Eye (1.5x), then ordinary hotspots (1.25x).")
 addToggle(FishingTab, "drops", "Auto collect drops", "Moves within pickup range of your landed drops and collects them.")
@@ -1153,7 +1169,7 @@ SettingsTab:CreateParagraph({
 -- Session cleanup was registered before discovery and UI loading.
 local periods = {fish = 2.5, hotspot = 25, kraken = 4, drops = 2.5, rods = 8, upgrades = 8,
 	index = 15, quest = 7, bounty = 10, trial = 80, codes = 3,
-	hatch = 10, placeEggs = 15, boosts = 10, saddles = 15}
+	hatch = 10, placeEggs = 15, boosts = 10, saddles = 15, luckTarget = 0.15}
 local actions = {fish = fish, hotspot = goHotspot, drops = autoDrops, rods = autoRods,
 	upgrades = autoUpgrades, index = autoIndex, quest = autoQuest, bounty = autoBounty,
 	trial = runTrial, codes = redeemNextCode, hatch = autoHatch,
@@ -1187,6 +1203,11 @@ task.spawn(function()
 			joinedKrakenId = nil
 			last.hotspot, last.fish = nil, nil
 			status("Kraken ended; resuming fishing")
+		end
+		if flags.fish and not krakenPriorityActive and not (trialBusy or trialService and trialService.flight)
+			and (last.luckTarget == nil or os.clock() - last.luckTarget >= periods.luckTarget) then
+			last.luckTarget = os.clock()
+			autoLuckTarget()
 		end
 		for key, action in pairs(actions) do
 			if flags[key] and (not krakenPriorityActive or not travelActions[key])
