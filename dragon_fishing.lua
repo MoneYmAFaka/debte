@@ -75,7 +75,7 @@ diagnostic(source and "Source found" or "Source missing after 15 seconds")
 local packages = RS:WaitForChild("Packages", 15)
 diagnostic(packages and "Packages found" or "Packages missing after 15 seconds")
 local alive = true
-local flags = {fish = false, hotspot = false, drops = false, rods = false, upgrades = false,
+local flags = {fish = false, hotspot = false, kraken = false, drops = false, rods = false, upgrades = false,
 	index = false, quest = false, bounty = false, trial = false, codes = false,
 	hatch = false, placeEggs = false, eggFreckle = false, eggScaled = false,
 	eggCrystal = false, eggGolden = false, eggRadiant = false,
@@ -144,7 +144,7 @@ local data, rodsGame, upgradesUtils, upgradeTrees, zonesSlice
 local tutorialUtils, indexUtils, questsGame, bountyBoards, bountyUtils
 local liveServices = {}
 local questService, bountyService, fishingService, rodsService, trialService
-local ridingService, skyService, luckService, dropService, fishingSlice
+local ridingService, skyService, luckService, dropService, fishingSlice, krakenService
 local liveServiceCount, catalogCount = 0, 0
 local discoveryBusy, discoveryAt, discoveryError = false, -math.huge, nil
 local discoverySummary
@@ -189,6 +189,7 @@ local serviceMethods = {
     TimeTrialService = {"start", "passRing"},
     RidingService = {"isInClouds"},
     SkyEventService = {}, LuckTargetService = {"hitShowing"}, DropService = {},
+    KrakenFightService = {"travel"},
     DataService = {}
 }
 local function acceptService(candidate)
@@ -241,6 +242,7 @@ local function discoverLive(force)
         trialService = liveServices.TimeTrialService
         ridingService = liveServices.RidingService
         skyService, luckService, dropService = liveServices.SkyEventService, liveServices.LuckTargetService, liveServices.DropService
+        krakenService = liveServices.KrakenFightService
         liveServiceCount = 0
         for _ in pairs(liveServices) do liveServiceCount = liveServiceCount + 1 end
         catalogCount = (rodsGame and 1 or 0) + (upgradesUtils and 1 or 0)
@@ -346,6 +348,50 @@ local function servicePosition(service, method, id)
 	if ok then return position end
 	return nil
 end
+local krakenCache, krakenCacheAt = {}, -math.huge
+local joinedKrakenId
+local function activeKraken()
+	local now = WS:GetServerTimeNow()
+	local fights = krakenService and krakenService.fights
+	if type(fights) ~= "table" then
+		if os.clock() - krakenCacheAt >= 4 then
+			krakenCacheAt = os.clock()
+			local response = fetch("KrakenFightService", "getFights")
+			krakenCache = type(response) == "table" and type(response.fights) == "table" and response.fights or {}
+		end
+		fights = krakenCache
+	end
+	local joined = krakenService and krakenService.sides and krakenService.sides[player]
+	local chosen, bestDistance
+	local part = root()
+	for _, fight in pairs(fights) do
+		if type(fight) == "table" and fight.id and typeof(fight.position) == "Vector3"
+			and type(fight.startsAt) == "number" and type(fight.endsAt) == "number"
+			and now >= fight.startsAt - 4 and now < fight.endsAt
+			and (type(fight.health) ~= "number" or fight.health > 0) then
+			if joined and joined.fightId == fight.id then return fight end
+			local distance = part and (part.Position - fight.position).Magnitude or 0
+			if not chosen or distance < bestDistance then chosen, bestDistance = fight, distance end
+		end
+	end
+	return chosen
+end
+local function autoKraken(fight)
+	if not fight then return end
+	local joined = krakenService and krakenService.sides and krakenService.sides[player]
+	if joined and joined.fightId == fight.id then return end
+	if not krakenService and joinedKrakenId == fight.id then return end
+	local travelled, reason = fetch("KrakenFightService", "travel", fight.id)
+	if travelled then
+		joinedKrakenId = fight.id
+		status("Joined Kraken fight " .. tostring(fight.tierId or fight.id))
+	elseif tp(fight.position, Vector3.new(25, 8, 0)) then
+		status("Moved near Kraken " .. tostring(fight.tierId or fight.id) .. "; checking fight range")
+	elseif reason then
+		status("Kraken travel failed: " .. tostring(reason))
+	end
+end
+local krakenPriorityActive = false
 local luckSpots, luckSpotsAt = {}, 0
 local function hotspots()
 	if os.clock() - luckSpotsAt < 8 then return luckSpots end
@@ -568,7 +614,7 @@ local function autoIndex()
 		if result then status("Claimed index steps") end
 	end
 end
-local zoneLevels = {starterIsland = 1, emberIsle = 2, frostpeak = 10, oasis = 20}
+local zoneLevels = {starterIsland = 1, emberIsle = 2, frostpeak = 10, oasis = 20, jungle = 30}
 local eggChoices = {
 	{id = "freckle", flag = "eggFreckle"}, {id = "scaled", flag = "eggScaled"},
 	{id = "crystal", flag = "eggCrystal"}, {id = "golden", flag = "eggGolden"},
@@ -828,7 +874,7 @@ local function moveTrialTo(destination, flight)
 	if not part or typeof(destination) ~= "Vector3" then return false end
 	local deadline = os.clock() + math.max(5, (destination - part.Position).Magnitude / trialTravelSpeed * 3 + 3)
 	local lastStep = os.clock()
-	while alive and trialService.flight == flight and os.clock() < deadline do
+	while alive and not krakenPriorityActive and trialService.flight == flight and os.clock() < deadline do
 		part = root()
 		if not part then return false end
 		local remaining = destination - part.Position
@@ -856,11 +902,10 @@ runTrial = function()
 	local part = root()
 	if not part then status("Character not ready for time trial") return end
 	local candidate, dist
-	local requiredLevel = {starterIsland = 1, emberIsle = 2, frostpeak = 10, oasis = 20}
 	local currentLevel = tonumber(zonesSlice and zonesSlice.level and zonesSlice.level()) or 1
 	for _, courseClient in pairs(service.binder:getObjects()) do
 		local course = courseClient.course
-		if course and course.perch and currentLevel >= (requiredLevel[course.id] or math.huge) then
+		if course and course.perch and currentLevel >= (zoneLevels[course.id] or math.huge) then
 			local d = (course.perch.Position - part.Position).Magnitude
 			if not dist or d < dist then candidate, dist = courseClient, d end
 		end
@@ -891,8 +936,8 @@ runTrial = function()
 			repeat
 				task.wait(0.1)
 				part = root()
-			until not alive or not part or not ridingService or not ridingService.isFloating or os.clock() >= settleDeadline
-			if not alive then return end
+			until not alive or krakenPriorityActive or not part or not ridingService or not ridingService.isFloating or os.clock() >= settleDeadline
+			if not alive or krakenPriorityActive then return end
 			if not part or (part.Position - course.perch.Position).Magnitude > 40 then
 				status("Trial travel did not hold near the perch; retry after landing")
 				return
@@ -910,10 +955,11 @@ runTrial = function()
 				status("Riding client has no usable dragon mount; equip a dragon and retry")
 				return
 			end
+			if krakenPriorityActive then return end
 			service:start(course.id)
 			local deadline = os.clock() + 12
-			while alive and os.clock() < deadline and not (service.flight and service.flight.mode == "flying") do task.wait(0.1) end
-			if not alive then return end
+			while alive and not krakenPriorityActive and os.clock() < deadline and not (service.flight and service.flight.mode == "flying") do task.wait(0.1) end
+			if not alive or krakenPriorityActive then return end
 			if not service.flight then
 				status("Game declined trial start (" .. tostring(course.id) .. "); check the game's message and stand on the perch")
 				return
@@ -930,7 +976,7 @@ runTrial = function()
 			flight.hoverPosition = flightRoot.Position
 			status("Trial started; moving through " .. tostring(#course.rings) .. " hoops")
 			for i, ring in ipairs(course.rings) do
-				if not alive or trialService.flight ~= flight then return end
+				if not alive or krakenPriorityActive or trialService.flight ~= flight then return end
 				if trialService.nextRing <= i then
 					local normal = ring.normal or Vector3.new(0, 0, 1)
 					local before = ring.position - normal * 6
@@ -1018,6 +1064,7 @@ local function addButton(tab, label, callback, info)
 end
 FishingTab:CreateSection("Casting and bonuses", false)
 addToggle(FishingTab, "fish", "Auto fish", "Casts free equipped lines; the game handles catches and recasts.")
+addToggle(FishingTab, "kraken", "Auto Kraken", "Uses the game's travel action, then moves into range if needed. Equipped dragons attack after joining.")
 addToggle(FishingTab, "hotspot", "Auto TP to best luck spot", "Prioritizes active Storm Eye (1.5x), then ordinary hotspots (1.25x).")
 addToggle(FishingTab, "drops", "Auto collect drops", "Moves within pickup range of your landed drops and collects them.")
 ProgressTab:CreateSection("Purchases and claims", false)
@@ -1104,20 +1151,46 @@ SettingsTab:CreateParagraph({
 	Content = "Puzzle and carry quest steps need manual play. Time trials are experimental. Settings save to DragonFishingSettings.json when the executor supports files."
 })
 -- Session cleanup was registered before discovery and UI loading.
-local periods = {fish = 2.5, hotspot = 25, drops = 2.5, rods = 8, upgrades = 8,
+local periods = {fish = 2.5, hotspot = 25, kraken = 4, drops = 2.5, rods = 8, upgrades = 8,
 	index = 15, quest = 7, bounty = 10, trial = 80, codes = 3,
 	hatch = 10, placeEggs = 15, boosts = 10, saddles = 15}
 local actions = {fish = fish, hotspot = goHotspot, drops = autoDrops, rods = autoRods,
 	upgrades = autoUpgrades, index = autoIndex, quest = autoQuest, bounty = autoBounty,
 	trial = runTrial, codes = redeemNextCode, hatch = autoHatch,
 	placeEggs = autoPlaceEggs, boosts = autoBoosts, saddles = autoSaddles}
+local travelActions = {fish = true, hotspot = true, drops = true, quest = true,
+	bounty = true, trial = true, hatch = true, placeEggs = true, saddles = true}
 task.spawn(function()
 	while alive do
         if not discoveryBusy and os.clock() - discoveryAt >= 10 then
             task.spawn(function() discoverLive(false); resolveRemotes() end)
         end
+		local fight = flags.kraken and activeKraken() or nil
+		if fight then
+			if not krakenPriorityActive then
+				krakenPriorityActive = true
+				last.kraken = nil
+				status("Kraken spawned; joining fight before fishing")
+			end
+			if trialService and trialService.flight and not trialService.isBusy
+				and type(trialService.quit) == "function" then
+				local ok, err = pcall(trialService.quit, trialService)
+				if not ok then status("Trial exit error: " .. tostring(err)) end
+			end
+			if last.kraken == nil or os.clock() - last.kraken >= periods.kraken then
+				last.kraken = os.clock()
+				local ok, err = pcall(autoKraken, fight)
+				if not ok then status("Kraken error: " .. tostring(err)) end
+			end
+		elseif krakenPriorityActive then
+			krakenPriorityActive = false
+			joinedKrakenId = nil
+			last.hotspot, last.fish = nil, nil
+			status("Kraken ended; resuming fishing")
+		end
 		for key, action in pairs(actions) do
-			if flags[key] and (key == "trial" or not (trialBusy or trialService and trialService.flight))
+			if flags[key] and (not krakenPriorityActive or not travelActions[key])
+				and (key == "trial" or not (trialBusy or trialService and trialService.flight))
 				and (last[key] == nil or os.clock() - last[key] >= periods[key]) then
 				last[key] = os.clock()
 				local ok, err = pcall(action)
