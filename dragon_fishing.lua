@@ -151,6 +151,7 @@ local questService, bountyService, fishingService, rodsService, trialService
 local ridingService, skyService, luckService, luckTargetSlice, dropService, fishingSlice, krakenService
 local raceService, raceSlice, raceUtils, wardenService, wardenUtils, wardenGame, tradeUpUtils
 local altarService, charmService, charmUtils, charmsGame, relicsGame, inventoryUtils, boostRingService
+local gearPuzzleUtils
 local liveServiceCount, catalogCount = 0, 0
 local discoveryBusy, discoveryAt, discoveryError = false, -math.huge, nil
 local discoverySummary
@@ -257,6 +258,8 @@ local function discoverLive(force)
                 if not inventoryUtils and hasMethods(candidate, "getOdds", "getUnequippedCount", "getDragon") then inventoryUtils = candidate end
                 if not boostRingService and hasMethods(candidate, "getRider", "trySpawn", "passRing")
                     and rawget(candidate, "folder") ~= nil then boostRingService = candidate end
+                if not gearPuzzleUtils and hasMethods(candidate, "readLayout", "findSolution", "solve")
+                    and type(rawget(candidate, "RADII")) == "table" then gearPuzzleUtils = candidate end
                 acceptService(candidate)
             end
             visited = visited + 1
@@ -823,6 +826,47 @@ local function autoSaddles()
 end
 local questCursor = 0
 local runTrial
+local gearSolutionCache = {}
+local function autoGearPuzzle(id, state, step)
+	if not gearPuzzleUtils or not step.view then
+		status("Quest " .. id .. ": gear puzzle data unavailable")
+		return
+	end
+	local view
+	for _, model in ipairs(CollectionService:GetTagged("QuestSpot")) do
+		if model:GetAttribute("spotId") == step.view then view = model; break end
+	end
+	if not view then status("Quest " .. id .. ": gear wall not loaded") return end
+	local cached = gearSolutionCache[step.view]
+	if not cached or cached.model ~= view then
+		local layout = gearPuzzleUtils.readLayout(view, step.spots)
+		if not layout then status("Quest " .. id .. ": gear layout unavailable") return end
+		local solution = gearPuzzleUtils.findSolution(layout, step.spots, step.gears)
+		if not solution then status("Quest " .. id .. ": no gear solution found") return end
+		cached = {model = view, solution = solution}
+		gearSolutionCache[step.view] = cached
+	end
+	local current, desired = state.gears or {}, cached.solution
+	for _, spotId in ipairs(step.spots) do
+		if current[spotId] and current[spotId] ~= desired[spotId] then
+			local pos = servicePosition(questService, "getSpotPosition", spotId)
+			if pos and not travelForAction(pos) then return end
+			fetch("QuestService", "useSpot", spotId, nil)
+			status("Quest " .. id .. ": clearing gear at " .. spotId)
+			return
+		end
+	end
+	for _, spotId in ipairs(step.spots) do
+		local gear = desired[spotId]
+		if gear and current[spotId] ~= gear then
+			local pos = servicePosition(questService, "getSpotPosition", spotId)
+			if pos and not travelForAction(pos) then return end
+			fetch("QuestService", "useSpot", spotId, gear)
+			status("Quest " .. id .. ": fitting " .. gear .. " at " .. spotId)
+			return
+		end
+	end
+end
 local function autoQuest()
 	local quests = value("quests")
 	if type(quests) ~= "table" or not questsGame then return end
@@ -839,6 +883,7 @@ local function autoQuest()
 				fetch("QuestService", kind == "talk" and "talk" or "deliver", id)
 				status("Quest " .. id .. ": " .. kind)
 			elseif kind == "inspect" then
+				if step.gears then autoGearPuzzle(id, state, step); return end
 				local spotId = step.spots and step.spots[1]
 				if not step.turns and not step.gears then
 					for _, candidate in ipairs(step.spots or {}) do
@@ -1450,7 +1495,7 @@ statusDisplay = SettingsTab:CreateLabel("Ready. Enable the features you want.")
 addButton(SettingsTab, "Stop and close", stop)
 SettingsTab:CreateParagraph({
 	Title = "Notes",
-	Content = "Gear puzzles need manual play. Time trials and Sky Races depend on live flight registration. Settings save to DragonFishingSettings.json when the executor supports files."
+	Content = "Quest puzzles require their models to be loaded. Time trials and Sky Races depend on live flight registration. Settings save to DragonFishingSettings.json when the executor supports files."
 })
 -- Session cleanup was registered before discovery and UI loading.
 local periods = {fish = 2.5, hotspot = 25, kraken = 4, drops = 2.5, rods = 8, upgrades = 8,
